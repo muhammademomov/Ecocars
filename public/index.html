@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мероси Сино — CRM</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">Мероси Сино<small>CRM</small></div>
+    <nav>
+      <a href="#/dashboard" data-route="dashboard">Дашборд</a>
+      <section class="sect" data-sect="stock">
+        <button type="button" class="group">Склад</button>
+        <div class="items">
+          <a href="#/materials" data-route="materials" class="sub">Сырьё</a>
+          <a href="#/products" data-route="products" class="sub">Продукты</a>
+          <a href="#/stock" data-route="stock" class="sub">Готовая продукция</a>
+          <a href="#/production" data-route="production" class="sub">Производство</a>
+        </div>
+      </section>
+      <section class="sect" data-sect="sales">
+        <button type="button" class="group">Отдел продаж</button>
+        <div class="items">
+          <a href="#/sales" data-route="sales" class="sub">Заявки</a>
+          <a href="#/customers" data-route="customers" class="sub">Заказчики</a>
+          <a href="#/overdue" data-route="overdue" class="sub">Просрочки</a>
+        </div>
+      </section>
+      <section class="sect" data-sect="acc">
+        <button type="button" class="group">Бухгалтерия</button>
+        <div class="items">
+          <a href="#/cash" data-route="cash" class="sub">Касса</a>
+          <a href="#/accounts" data-route="accounts" class="sub">Банки и счета</a>
+          <a href="#/assets" data-route="assets" class="sub">Основные средства</a>
+          <a href="#/pnl" data-route="pnl" class="sub">ОПиУ</a>
+          <a href="#/cashflow" data-route="cashflow" class="sub">ДДС</a>
+          <a href="#/balance" data-route="balance" class="sub">Баланс</a>
+        </div>
+      </section>
+      <section class="sect" data-sect="hr">
+        <button type="button" class="group">HR отдел</button>
+        <div class="items">
+          <a href="#/employees" data-route="employees" class="sub">Сотрудники</a>
+        </div>
+      </section>
+    </nav>
+    <div id="demo" class="demo"></div>
+  </aside>
+  <main id="view"></main>
+  <dialog id="dialog"></dialog>
+  <div id="toast" role="status"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

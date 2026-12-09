@@ -1,0 +1,389 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+
+export const UNITS = {
+  g: { label: 'г', family: 'mass', factor: 1 },
+  kg: { label: 'кг', family: 'mass', factor: 1000 },
+  ml: { label: 'мл', family: 'volume', factor: 1 },
+  l: { label: 'л', family: 'volume', factor: 1000 },
+  pcs: { label: 'шт', family: 'count', factor: 1 },
+};
+
+// Статус заявки показывает, где она сейчас (доставка). Оплата считается отдельно по кассе.
+export const ORDER_STATUSES = {
+  new: 'Новая',
+  warehouse: 'На складе',
+  delivered: 'Доставлена',
+  cancelled: 'Отменена',
+};
+
+export const CASH_METHODS = {
+  cash: 'Наличные', amonatbonk: 'Амонатбонк', dci: 'ДСИ', alif: 'Алиф', eskhata: 'Эсхата', other: 'Другое',
+};
+export const CASH_CATEGORIES = {
+  income: ['Оплата от заказчика', 'Предоплата', 'Возврат', 'Прочий приход'],
+  expense: ['Закупка сырья', 'Зарплата', 'Аванс', 'Аренда', 'Коммунальные услуги', 'Транспорт', 'Ремонт и обслуживание', 'Налоги и сборы', 'Покупка основных средств', 'Прочий расход'],
+};
+
+export const ASSET_CATEGORIES = ['Оборудование', 'Транспорт', 'Компьютеры и техника', 'Мебель и инвентарь', 'Здания и помещения', 'Прочее'];
+
+export const PAYMENT_KINDS = { salary: 'Зарплата', advance: 'Аванс', bonus: 'Премия' };
+export const VACATION_KINDS = { annual: 'Ежегодный отпуск', unpaid: 'Без сохранения', sick: 'Больничный' };
+
+// Сколько стоит `amount` в единице `unit`, если цена задана за 1 `matUnit`.
+export function lineCost(amount, unit, matUnit, price) {
+  const a = UNITS[unit];
+  const m = UNITS[matUnit];
+  if (!a || !m || a.family !== m.family) return null;
+  return (amount * a.factor / m.factor) * price;
+}
+
+// Перевод количества из одной единицы в другую (только внутри одного семейства).
+export function convert(amount, from, to) {
+  const a = UNITS[from];
+  const b = UNITS[to];
+  if (!a || !b || a.family !== b.family) return null;
+  return amount * a.factor / b.factor;
+}
+
+// Себестоимость единицы продукта на дату: средняя по выпускам до этой даты (если их не было, по всем выпускам;
+// если выпусков нет совсем, по составу продукта). Фиксируется в заявке при доставке, чтобы прошлые отчёты не менялись.
+export function unitCostAt(db, productId, day) {
+  if (!productId) return 0;
+  const sums = (cond, args) => db.prepare(`SELECT COALESCE(SUM(r.quantity), 0) AS qty,
+    COALESCE(SUM((SELECT COALESCE(SUM(i.cost), 0) FROM production_run_items i WHERE i.run_id = r.id)), 0) AS cost
+    FROM production_runs r WHERE r.product_id = ? ${cond}`).get(productId, ...args);
+  let a = sums('AND r.produced_at <= ?', [day]);
+  if (!(a.qty > 0)) a = sums('', []);
+  if (a.qty > 0) return a.cost / a.qty;
+  return db.prepare('SELECT pm.amount, pm.unit, m.unit AS mu, m.price FROM product_materials pm JOIN materials m ON m.id = pm.material_id WHERE pm.product_id = ?')
+    .all(productId).reduce((t, r) => t + (lineCost(r.amount, r.unit, r.mu, r.price) ?? 0), 0);
+}
+
+export function openDb(file = process.env.DB_FILE || 'data/merosi.db') {
+  if (file !== ':memory:') mkdirSync(file.replace(/[^/]*$/, '') || '.', { recursive: true });
+  const db = new DatabaseSync(file);
+  renameLegacySales(db);
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS materials (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      unit TEXT NOT NULL,
+      initial_quantity REAL NOT NULL DEFAULT 0,
+      quantity REAL NOT NULL DEFAULT 0,
+      price REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS product_materials (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      material_id INTEGER NOT NULL REFERENCES materials(id) ON DELETE RESTRICT,
+      amount REAL NOT NULL,
+      unit TEXT NOT NULL,
+      UNIQUE (product_id, material_id)
+    );
+    CREATE TABLE IF NOT EXISTS customers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      contact_person TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+      product_name TEXT NOT NULL,
+      customer_id INTEGER REFERENCES customers(id) ON DELETE RESTRICT,
+      customer TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      price REAL NOT NULL,
+      manager TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'new',
+      sold_at TEXT NOT NULL,
+      grace_days INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS cash_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK (kind IN ('income', 'expense')),
+      number TEXT NOT NULL,
+      entry_date TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      counterparty TEXT NOT NULL DEFAULT '',
+      customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+      responsible TEXT NOT NULL DEFAULT '',
+      method TEXT NOT NULL,
+      amount REAL NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS fixed_assets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT '',
+      inventory_no TEXT NOT NULL DEFAULT '',
+      purchase_date TEXT NOT NULL,
+      cost REAL NOT NULL,
+      depreciation_rate REAL NOT NULL DEFAULT 0,
+      responsible TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      disposed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      key TEXT UNIQUE,
+      name TEXT NOT NULL,
+      bank TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'bank',
+      currency TEXT NOT NULL DEFAULT 'TJS',
+      opening_balance REAL NOT NULL DEFAULT 0,
+      opening_rate REAL NOT NULL DEFAULT 1,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS exchange_rates (
+      currency TEXT PRIMARY KEY,
+      rate REAL NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      number TEXT NOT NULL,
+      entry_date TEXT NOT NULL,
+      from_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+      to_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+      amount_from REAL NOT NULL,
+      amount_to REAL NOT NULL,
+      rate REAL NOT NULL DEFAULT 1,
+      tjs_value REAL NOT NULL,
+      responsible TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS material_revaluations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      material_id INTEGER REFERENCES materials(id) ON DELETE SET NULL,
+      entry_date TEXT NOT NULL,
+      amount REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stock_adjustments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+      product_name TEXT NOT NULL DEFAULT '',
+      entry_date TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      unit_cost REAL,
+      reason TEXT NOT NULL,
+      responsible TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS cash_allocations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cash_id INTEGER NOT NULL REFERENCES cash_entries(id) ON DELETE CASCADE,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      amount REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS employees (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL,
+      position TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      hire_date TEXT NOT NULL,
+      dismissed_at TEXT,
+      salary REAL NOT NULL DEFAULT 0,
+      work_days_month INTEGER NOT NULL DEFAULT 26,
+      vacation_days_year INTEGER NOT NULL DEFAULT 24,
+      photo TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS employee_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'salary',
+      period_from TEXT NOT NULL,
+      period_to TEXT NOT NULL,
+      days INTEGER NOT NULL DEFAULT 0,
+      amount REAL NOT NULL,
+      paid_at TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS employee_vacations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'annual',
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS employee_assets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      inventory_no TEXT NOT NULL DEFAULT '',
+      value REAL NOT NULL DEFAULT 0,
+      issued_at TEXT NOT NULL,
+      returned_at TEXT,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS production_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+      product_name TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      produced_at TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS production_run_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL REFERENCES production_runs(id) ON DELETE CASCADE,
+      material_id INTEGER REFERENCES materials(id) ON DELETE SET NULL,
+      material_name TEXT NOT NULL,
+      amount REAL NOT NULL,
+      unit TEXT NOT NULL,
+      material_unit TEXT NOT NULL,
+      price REAL NOT NULL,
+      cost REAL NOT NULL
+    );
+  `);
+  migrate(db);
+  return db;
+}
+
+// quantity — остаток на складе, initial_quantity — первоначальное количество (израсходовано = initial − quantity).
+function migrate(db) {
+  migrateInitialQuantity(db);
+  migrateOrderCustomers(db);
+  migrateOrderPayments(db);
+  migrateAccounts(db);
+  migrateAdjustments(db);
+  if (!hasColumn(db, 'employee_payments', 'cash_id')) db.exec('ALTER TABLE employee_payments ADD COLUMN cash_id INTEGER REFERENCES cash_entries(id) ON DELETE SET NULL');
+}
+
+// Корректировки склада остаются в учёте и после удаления продукта (раньше удалялись вместе с ним) и хранят себестоимость на дату.
+function migrateAdjustments(db) {
+  const cols = db.prepare('PRAGMA table_info(stock_adjustments)').all();
+  if (cols.some((c) => c.name === 'product_id' && c.notnull)) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.exec(`
+      CREATE TABLE stock_adjustments_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+        product_name TEXT NOT NULL DEFAULT '',
+        entry_date TEXT NOT NULL,
+        quantity REAL NOT NULL,
+        unit_cost REAL,
+        reason TEXT NOT NULL,
+        responsible TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT INTO stock_adjustments_new (id, product_id, entry_date, quantity, reason, responsible, created_at)
+        SELECT id, product_id, entry_date, quantity, reason, responsible, created_at FROM stock_adjustments;
+      DROP TABLE stock_adjustments;
+      ALTER TABLE stock_adjustments_new RENAME TO stock_adjustments;
+    `);
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+  for (const a of db.prepare('SELECT id, product_id, entry_date FROM stock_adjustments WHERE unit_cost IS NULL').all()) {
+    db.prepare('UPDATE stock_adjustments SET unit_cost = ?, product_name = COALESCE((SELECT name FROM products WHERE id = ?), product_name) WHERE id = ?')
+      .run(unitCostAt(db, a.product_id, a.entry_date), a.product_id, a.id);
+  }
+}
+
+// Способ оплаты кассы превращается в счёт: наличные и банки становятся счетами в сомони, ордера привязываются к ним.
+// Ордер хранит валюту счёта, курс и сумму в сомони (для отчётов).
+function migrateAccounts(db) {
+  if (!db.prepare('SELECT 1 FROM accounts LIMIT 1').get()) {
+    const ins = db.prepare('INSERT INTO accounts (key, name, bank, kind, currency) VALUES (?, ?, ?, ?, ?)');
+    for (const [key, label] of Object.entries(CASH_METHODS)) {
+      const bank = ['amonatbonk', 'dci', 'alif', 'eskhata'].includes(key);
+      ins.run(key, label, bank ? label : '', bank ? 'bank' : 'cash', 'TJS');
+    }
+  }
+  if (!hasColumn(db, 'cash_entries', 'account_id')) db.exec('ALTER TABLE cash_entries ADD COLUMN account_id INTEGER REFERENCES accounts(id) ON DELETE RESTRICT');
+  if (!hasColumn(db, 'cash_entries', 'rate')) db.exec('ALTER TABLE cash_entries ADD COLUMN rate REAL NOT NULL DEFAULT 1');
+  if (!hasColumn(db, 'cash_entries', 'amount_tjs')) db.exec('ALTER TABLE cash_entries ADD COLUMN amount_tjs REAL');
+  db.exec(`
+    UPDATE cash_entries SET account_id = (SELECT id FROM accounts WHERE key = cash_entries.method) WHERE account_id IS NULL;
+    UPDATE cash_entries SET account_id = (SELECT id FROM accounts WHERE key = 'other') WHERE account_id IS NULL;
+    UPDATE cash_entries SET amount_tjs = amount * rate WHERE amount_tjs IS NULL;
+  `);
+}
+
+const hasColumn = (db, table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+
+// Оплата теперь считается по кассе: старый статус «Оплачен» превращается в «Доставлена» + пометку,
+// что заявка уже оплачена (в кассе этих денег нет). У заказчика появляется куратор (менеджер).
+function migrateOrderPayments(db) {
+  if (!hasColumn(db, 'orders', 'legacy_paid')) db.exec('ALTER TABLE orders ADD COLUMN legacy_paid INTEGER NOT NULL DEFAULT 0');
+  if (!hasColumn(db, 'orders', 'delivered_at')) db.exec('ALTER TABLE orders ADD COLUMN delivered_at TEXT');
+  if (!hasColumn(db, 'orders', 'unit_cost')) db.exec('ALTER TABLE orders ADD COLUMN unit_cost REAL');
+  if (!hasColumn(db, 'orders', 'shipped_at')) db.exec('ALTER TABLE orders ADD COLUMN shipped_at TEXT');
+  if (!hasColumn(db, 'customers', 'manager')) db.exec("ALTER TABLE customers ADD COLUMN manager TEXT NOT NULL DEFAULT ''");
+  db.exec(`
+    UPDATE orders SET legacy_paid = 1, status = 'delivered' WHERE status = 'paid';
+    UPDATE orders SET status = 'warehouse' WHERE status IN ('in_progress', 'ready');
+    UPDATE orders SET status = 'delivered', delivered_at = COALESCE(delivered_at, shipped_at, sold_at) WHERE status = 'courier';
+    UPDATE orders SET status = 'delivered' WHERE status = 'shipped';
+    UPDATE orders SET delivered_at = sold_at WHERE status = 'delivered' AND delivered_at IS NULL;
+    UPDATE orders SET shipped_at = COALESCE(delivered_at, sold_at) WHERE status = 'delivered' AND shipped_at IS NULL;
+  `);
+  // у уже доставленных заявок фиксируем себестоимость единицы на дату доставки
+  for (const o of db.prepare("SELECT id, product_id, delivered_at, sold_at FROM orders WHERE status = 'delivered' AND unit_cost IS NULL").all()) {
+    db.prepare('UPDATE orders SET unit_cost = ? WHERE id = ?').run(unitCostAt(db, o.product_id, o.delivered_at ?? o.sold_at), o.id);
+  }
+}
+
+// Таблица продаж называлась sales, теперь orders (в интерфейсе это по-прежнему «Продажи»).
+function renameLegacySales(db) {
+  const has = (t) => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+  if (has('sales') && !has('orders')) db.exec('ALTER TABLE sales RENAME TO orders');
+}
+
+// Продажи ссылаются на справочник заказчиков; для старых записей заказчики создаются из названий.
+function migrateOrderCustomers(db) {
+  if (db.prepare('PRAGMA table_info(orders)').all().some((c) => c.name === 'customer_id')) return;
+  db.exec('BEGIN');
+  try {
+    db.exec('ALTER TABLE orders ADD COLUMN customer_id INTEGER REFERENCES customers(id) ON DELETE RESTRICT');
+    const byName = new Map();
+    for (const o of db.prepare('SELECT id, customer FROM orders ORDER BY id').all()) {
+      const key = o.customer.trim().toLowerCase();
+      if (!byName.has(key)) {
+        byName.set(key, db.prepare('INSERT INTO customers (name) VALUES (?)').run(o.customer.trim()).lastInsertRowid);
+      }
+      db.prepare('UPDATE orders SET customer_id = ? WHERE id = ?').run(byName.get(key), o.id);
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+function migrateInitialQuantity(db) {
+  if (db.prepare('PRAGMA table_info(materials)').all().some((c) => c.name === 'initial_quantity')) return;
+  db.exec('BEGIN');
+  try {
+    db.exec('ALTER TABLE materials ADD COLUMN initial_quantity REAL NOT NULL DEFAULT 0');
+    // Для уже существующего сырья: первоначально = остаток + всё, что ушло в выпуски.
+    for (const m of db.prepare('SELECT id, unit, quantity FROM materials').all()) {
+      let used = 0;
+      for (const it of db.prepare('SELECT amount, unit FROM production_run_items WHERE material_id = ?').all(m.id)) {
+        used += convert(it.amount, it.unit, m.unit) ?? 0;
+      }
+      db.prepare('UPDATE materials SET initial_quantity = ? WHERE id = ?').run(m.quantity + used, m.id);
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
