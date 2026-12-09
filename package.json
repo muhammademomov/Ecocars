@@ -1,7 +1,7 @@
 {
   "name": "ecocars-crm",
   "version": "0.1.0",
-  "description": "CRM для завода Мероси Сино: склад, сырьё, продукты",
+  "description": "CRM автосервиса электромобилей EcoCars",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.13" },
