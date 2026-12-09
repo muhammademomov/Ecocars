@@ -2177,18 +2177,16 @@ function addExportButton(name) {
 const svc = initService({ h, api, toast, openForm, field, confirmDialog, money, fmt, fmtDate, today, view, dialog });
 Object.assign(pages, svc.pages);
 let me = null;
-const HOME = { director: 'dashboard', admin: 'repairs', cashier: 'topay', master: 'master' };
-// Какие страницы открыты каждой роли (сервер всё равно проверяет права сам).
-const ALLOWED = {
-  admin: ['repairs', 'clients', 'sms'],
-  cashier: ['topay', 'cash', 'accounts'],
-  master: ['master'],
-};
-const allowed = (name) => me.role === 'director' ? name !== 'master' : (ALLOWED[me.role] ?? []).includes(name);
+// Какой раздел нужен для каждой страницы. Главный админ видит всё, остальным — что он отметил (сервер проверяет сам).
+const PAGE_SEC = { dashboard: 'dashboard', repairs: 'repairs', clients: 'clients', sms: 'sms', master: 'master', topay: 'topay', cash: 'cash', accounts: 'cash',
+  pnl: 'reports', cashflow: 'reports', balance: 'reports', assets: 'reports', employees: 'staff', masters: 'staff', users: 'access', settings: 'access' };
+const has = (k) => me.sections.includes(k);
+const allowed = (name) => (name === 'master' ? has('master') && me.role !== 'director' : has(PAGE_SEC[name]));
+const HOME = () => ['dashboard', 'repairs', 'topay', 'master', 'clients', 'sms', 'cash', 'pnl', 'employees', 'users'].find((p) => allowed(p)) ?? 'repairs';
 
 async function route() {
-  const raw = location.hash.replace('#/', '') || HOME[me.role];
-  const name = pages[raw] && allowed(raw) ? raw : HOME[me.role];
+  const raw = location.hash.replace('#/', '') || HOME();
+  const name = pages[raw] && allowed(raw) ? raw : HOME();
   const page = pages[name];
   document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === name));
   document.querySelector(`nav a.active`)?.closest('.sect')?.classList.add('open'); // раздел с открытой страницей раскрыт
@@ -2202,19 +2200,22 @@ async function boot(user) {
   me = user;
   svc.setUser(user);
   document.body.classList.remove('login-mode');
-  document.body.dataset.role = me.role;
-  document.querySelectorAll('[data-roles]').forEach((el) => { el.hidden = !el.dataset.roles.split(' ').includes(me.role); });
+  // Только мастер (без других разделов) работает в простом режиме: крупные кнопки, без меню.
+  document.body.dataset.role = me.sections.length === 1 && has('master') ? 'master' : 'office';
+  document.querySelectorAll('nav a[data-route]').forEach((a) => { a.hidden = !allowed(a.dataset.route); });
+  document.querySelectorAll('nav .sect').forEach((s) => { s.hidden = ![...s.querySelectorAll('a[data-route]')].some((a) => !a.hidden); });
   $('#me').replaceChildren(h('div', { class: 'me-name' }, me.full_name, h('small', {}, me.role_label)),
     h('button', { class: 'link', onclick: () => svc.changePassword() }, 'Сменить пароль'),
     h('button', { class: 'link', onclick: async () => { await api('/auth/logout', 'POST', {}); location.hash = ''; location.reload(); } }, 'Выйти'));
   const meta = await svc.loadMeta();
   $('#brand-name').textContent = meta.company_name;
-  if (['director', 'cashier'].includes(me.role)) cashMeta = await api('/cash/meta');
-  if (me.role === 'director') { hrKinds = await api('/hr/kinds'); units = await api('/units'); orderStatuses = await api('/orders/statuses'); drawDemo(); }
+  if (has('cash') || has('topay')) cashMeta = await api('/cash/meta');
+  if (has('staff')) hrKinds = await api('/hr/kinds');
+  if (me.role === 'director') { units = await api('/units'); orderStatuses = await api('/orders/statuses'); drawDemo(); }
   window.addEventListener('hashchange', () => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); route(); });
   await route();
   // Уведомления: раз в 20 секунд проверяем, не появилось ли новых задач; экран мастера и кассы обновляется сам.
-  const refresh = () => { const cur = location.hash.replace('#/', '') || HOME[me.role]; if (['master', 'topay', 'repairs'].includes(cur) && !dialog.open) route(); };
+  const refresh = () => { const cur = location.hash.replace('#/', '') || HOME(); if (['master', 'topay', 'repairs'].includes(cur) && !dialog.open) route(); };
   svc.pollTasks();
   setInterval(() => svc.pollTasks(refresh), 20000);
 }

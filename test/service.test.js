@@ -208,3 +208,37 @@ test('клиенты: VIN проверяется, поиск по телефон
     assert.equal((await admin('/api/clients', 'POST', { last_name: 'В', first_name: 'Г', phone: '2', car: { brand: 'Zeekr', vin: 'LB37622Z4PX012345' } })).status, 409);
   } finally { close(); }
 });
+
+test('доступ по галочкам: главный админ отмечает разделы каждому сотруднику', async () => {
+  const { call, as, close } = await start();
+  try {
+    const { admin, master, kassa, masterId } = await team(call, as);
+    // по умолчанию мастер не видит кассу, администратор не видит бухгалтерию
+    assert.equal((await master('/api/cash')).status, 403);
+    assert.equal((await admin('/api/reports?from=2026-01-01&to=2026-12-31')).status, 403);
+    const users = (await call('/api/users')).data;
+    const id = (login) => users.find((u) => u.login === login).id;
+    assert.deepEqual(users.find((u) => u.login === 'kassa').sections, ['topay', 'cash']);
+    // администратору открыли кассу и бухгалтерию
+    assert.equal((await call(`/api/users/${id('admin')}`, 'PUT', { sections: ['repairs', 'clients', 'sms', 'cash', 'reports'] })).status, 200);
+    const admin2 = await as('admin', '1234');
+    assert.equal((await admin2('/api/cash')).status, 200);
+    assert.equal((await admin2('/api/auth/state')).data.user.sections.includes('reports'), true);
+    // кассиру закрыли кассу: остался только приём оплаты, банки ему не видны
+    await call(`/api/users/${id('kassa')}`, 'PUT', { sections: ['topay'] });
+    // мастеру дали ещё и кассу, но данные клиента в заявке он всё равно не видит
+    await call(`/api/users/${id('master')}`, 'PUT', { sections: ['master', 'cash'] });
+    const master2 = await as('master', '1234');
+    assert.equal((await master2('/api/cash')).status, 200);
+    const r = (await newRepair(admin2, masterId)).data;
+    const seen = (await master2(`/api/repairs/${r.id}`)).data;
+    assert.equal(seen.client, undefined);
+    assert.equal((await master2('/api/clients')).status, 403);
+    // пустой список разделов не сохраняется, сотрудник не может открыть себе доступы
+    assert.equal((await call(`/api/users/${id('kassa')}`, 'PUT', { sections: [] })).status, 400);
+    assert.equal((await admin2(`/api/users/${id('admin')}`, 'PUT', { sections: ['access'] })).status, 403);
+    // мастера по-прежнему в списке мастеров
+    assert.ok((await call('/api/service/meta')).data.masters.some((m) => m.id === masterId));
+    void kassa;
+  } finally { close(); }
+});

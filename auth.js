@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { ROLES } from './db.js';
+import { ROLES, SECTIONS, ROLE_SECTIONS } from './db.js';
 
 // Пароли хранятся как scrypt-хэш с солью: «соль:хэш» в hex.
 export function hashPassword(password) {
@@ -40,12 +40,21 @@ const readCookie = (req, name) => {
 export function currentUser(db, req) {
   const token = readCookie(req, COOKIE);
   if (!token) return null;
-  const row = db.prepare(`SELECT u.id, u.login, u.full_name, u.role, u.active, s.expires_at, s.token FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`).get(token);
+  const row = db.prepare(`SELECT u.id, u.login, u.full_name, u.role, u.sections, u.active, s.expires_at, s.token FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`).get(token);
   if (!row || row.expires_at < Date.now() || !row.active) return null;
-  return { id: row.id, login: row.login, full_name: row.full_name, role: row.role, token: row.token };
+  return { id: row.id, login: row.login, full_name: row.full_name, role: row.role, sections: sectionsOf(row), token: row.token };
 }
 
-export const publicUser = (u) => u && ({ id: u.id, login: u.login, full_name: u.full_name, role: u.role, role_label: ROLES[u.role] });
+// Главный админ видит всё; остальным открыто то, что он отметил (или набор по умолчанию для должности).
+export function sectionsOf(u) {
+  if (u.role === 'director') return Object.keys(SECTIONS);
+  let list = null;
+  if (Array.isArray(u.sections)) list = u.sections;
+  else try { list = u.sections ? JSON.parse(u.sections) : null; } catch { list = null; }
+  return (Array.isArray(list) ? list : ROLE_SECTIONS[u.role] ?? []).filter((k) => SECTIONS[k]);
+}
+export const can = (me, key) => !!me && (me.role === 'director' || (me.sections ?? sectionsOf(me)).includes(key));
+export const publicUser = (u) => u && ({ id: u.id, login: u.login, full_name: u.full_name, role: u.role, role_label: ROLES[u.role], sections: sectionsOf(u) });
 
 // Защита от перебора пароля: после 5 неудачных попыток вход с этим логином закрыт на 10 минут.
 const failures = new Map();
@@ -61,13 +70,13 @@ export function loginFailed(login) {
 }
 export const loginOk = (login) => failures.delete(login.toLowerCase());
 
-// Права на старые разделы (из Мероси Сино) задаются по началу пути.
+// Права на старые разделы (из Мероси Сино) задаются по началу пути: какой раздел нужен.
 const LEGACY = [
-  [/^\/api\/(cash|accounts|transfers|rates)(\/|$)/, ['director', 'cashier']],
-  [/^\/api\/(reports|fixed-assets|employees|employee-|hr)/, ['director']],
-  [/^\/api\/(materials|products|production|stock|orders|customers|units|demo)(\/|$)/, ['director']],
+  [/^\/api\/(cash|accounts|transfers|rates)(\/|$)/, ['cash', 'topay']],
+  [/^\/api\/(reports|fixed-assets)/, ['reports']],
+  [/^\/api\/(employees|employee-|hr)/, ['staff']],
 ];
-export function legacyRoles(path) {
-  for (const [re, roles] of LEGACY) if (re.test(path)) return roles;
-  return ['director'];
+export function legacySections(path) {
+  for (const [re, keys] of LEGACY) if (re.test(path)) return keys;
+  return ['access'];
 }

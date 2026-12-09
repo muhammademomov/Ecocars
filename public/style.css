@@ -337,3 +337,8 @@ body.login-mode main { display: flex; align-items: center; justify-content: cent
   .item-row { grid-template-columns: 1fr 1fr; }
   .item-row .n { grid-column: 1 / -1; order: -1; }
 }
+
+/* галочки разделов в «Доступ в CRM» */
+.sec-checks { display: grid; gap: 6px; margin: 4px 0 8px; }
+.sec-checks .check { display: flex; gap: 8px; align-items: flex-start; font-size: 15px; }
+.sec-checks input { width: 18px; height: 18px; margin-top: 2px; flex: none; }

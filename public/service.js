@@ -18,8 +18,9 @@ export function initService(ui) {
   const label = (k) => meta.statuses.find((s) => s.key === k)?.label ?? k;
   const badge = (k) => h('span', { class: `badge rs rs-${k}` }, label(k));
   const late = (r) => ['new', 'review', 'parts', 'done', 'prepay', 'extra_pay', 'final_pay'].includes(r.status) && (Date.now() - stamp(r.status_at)) > 3 * 3600000;
-  const isOffice = () => ['admin', 'director'].includes(me?.role);
-  const canPay = () => ['cashier', 'director'].includes(me?.role);
+  const has = (k) => !!me?.sections?.includes(k);
+  const isOffice = () => has('repairs');
+  const canPay = () => has('topay');
   const plate = (car) => (car.plate ? h('span', { class: 'plate' }, car.plate) : null);
   const NEXT = {
     new: 'Выберите мастера и отправьте машину на осмотр.',
@@ -50,8 +51,8 @@ export function initService(ui) {
     try {
       const t = await api('/me/tasks');
       document.querySelectorAll('.nav-badge').forEach((b) => {
-        const mine = b.dataset.badge === me.role || (me.role === 'director' && b.dataset.badge === 'admin');
-        b.textContent = mine && t.count ? t.count : '';
+        const n = t.by?.[b.dataset.badge] ?? 0;
+        b.textContent = n || '';
       });
       document.title = `${t.count ? `(${t.count}) ` : ''}EcoCars — CRM`;
       if (lastTasks) {
@@ -480,15 +481,15 @@ export function initService(ui) {
 
   /* ---------- Касса: к оплате ---------- */
   async function renderTopay() {
-    const [list, cash] = await Promise.all([api('/repairs'), api('/cash')]);
-    const queue = me.role === 'cashier' ? list : list.filter((r) => r.due > 0);
+    const [list, cash] = await Promise.all([api('/repairs?pay=1'), api('/cash')]);
+    const queue = list.filter((r) => r.due > 0);
     const todays = cash.filter((e) => e.repair_id && e.kind === 'income' && e.entry_date === today());
     view.replaceChildren(h('h1', {}, 'К оплате'), h('p', { class: 'sub-title' }, 'Клиенты, которые сейчас должны заплатить. Нажмите «Принять оплату», сумма уже подставлена.'),
       queue.length ? h('div', { class: 'pay-grid' }, queue.map((r) => h('div', { class: 'pay-card' },
         h('div', { class: 'muted' }, `Заявка №${r.id} · ${r.category || label(r.status)}`),
         h('div', { class: 'pay-who' }, r.client_name), h('div', {}, r.car.title, ' ', plate(r.car)),
         h('div', { class: 'big' }, money(r.due)),
-        h('button', { class: 'primary big', onclick: async () => payDialog(me.role === 'cashier' ? r : await api(`/repairs/${r.id}`), renderTopay) }, 'Принять оплату'))))
+        h('button', { class: 'primary big', onclick: async () => payDialog(r, renderTopay) }, 'Принять оплату'))))
         : h('div', { class: 'card' }, h('div', { class: 'empty' }, 'Сейчас никто не ждёт оплаты.')),
       h('h3', {}, `Принято сегодня по заявкам: ${money(todays.reduce((t, e) => t + e.amount_tjs, 0))}`),
       todays.length ? h('div', { class: 'card' }, h('table', {}, h('tbody', {}, todays.map((e) => h('tr', {}, h('td', {}, e.number), h('td', {}, e.counterparty), h('td', {}, e.category),
@@ -497,7 +498,7 @@ export function initService(ui) {
 
   /* ---------- Экран мастера ---------- */
   async function renderMaster() {
-    const list = await api('/repairs');
+    const list = await api('/repairs?mine=1');
     const todo = list.filter((r) => ['check', 'repair'].includes(r.status)).sort((a, b) => a.status_at.localeCompare(b.status_at));
     const waiting = list.filter((r) => !['check', 'repair'].includes(r.status));
     const WAIT = { review: 'Администратор звонит клиенту', prepay: 'Ждём предоплату', parts: 'Ждём ответ клиента по запчасти', extra_pay: 'Ждём доплату за запчасть', done: 'Сдана, ждём клиента', final_pay: 'Сдана, клиент оплачивает', closed: 'Сдана' };
@@ -548,24 +549,38 @@ export function initService(ui) {
   }
 
   /* ---------- Пользователи ---------- */
+  const SEC_SHORT = { dashboard: 'Дашборд', repairs: 'Заявки', clients: 'Клиенты', sms: 'SMS', master: 'Мастер', topay: 'Приём оплаты', cash: 'Касса', reports: 'Бухгалтерия', staff: 'Сотрудники', access: 'Доступ'};
   async function renderUsers() {
     const list = await api('/users');
     const edit = (u) => openForm(u ? 'Изменить доступ' : 'Новый пользователь', (f) => {
       const name = h('input', { required: true, value: u?.full_name ?? '' });
       const login = h('input', { required: true, value: u?.login ?? '', autocomplete: 'off', placeholder: 'латиницей, например bahtiyor' });
       const pass = h('input', { type: 'text', autocomplete: 'new-password', required: !u, placeholder: u ? 'Оставьте пустым, чтобы не менять' : 'Не короче 4 символов' });
-      const role = h('select', {}, meta.roles.map((r) => h('option', { value: r.key, selected: (u?.role ?? 'master') === r.key }, r.label)));
+      const role = h('select', {}, meta.roles.filter((r) => r.key !== 'director' || me.role === 'director' || u?.role === 'director').map((r) => h('option', { value: r.key, selected: (u?.role ?? 'master') === r.key }, r.label)));
+      // Галочки разделов: главный админ сам решает, что видит каждый сотрудник.
+      let chosen = new Set(u?.sections ?? meta.role_sections[role.value] ?? []);
+      const box = h('div', { class: 'sec-checks' });
+      const drawBox = () => {
+        const full = role.value === 'director';
+        box.replaceChildren(...(full ? [h('div', { class: 'hint' }, 'Главный админ видит всё и раздаёт доступы.')] : meta.sections.map((sct) => {
+          const cb = h('input', { type: 'checkbox', checked: chosen.has(sct.key), onchange: () => { if (cb.checked) chosen.add(sct.key); else chosen.delete(sct.key); } });
+          return h('label', { class: 'check' }, cb, ' ', sct.label);
+        })));
+      };
+      role.addEventListener('change', () => { chosen = new Set(meta.role_sections[role.value] ?? []); drawBox(); });
+      drawBox();
       const phone = h('input', { value: u?.phone ?? '' });
       const active = h('input', { type: 'checkbox', checked: u ? !!u.active : true });
-      f.append(field('Имя', name), h('div', { class: 'row two' }, field('Роль', role), field('Телефон', phone)), h('div', { class: 'row two' }, field('Логин', login), field('Пароль', pass)),
+      f.append(field('Имя', name), h('div', { class: 'row two' }, field('Должность', role), field('Телефон', phone)), h('div', { class: 'row two' }, field('Логин', login), field('Пароль', pass)),
         h('label', { class: 'check' }, active, ' Может входить в CRM'),
-        h('div', { class: 'hint' }, 'Мастер видит только свои машины, без данных клиента. Кассир видит только оплату. Администратор ведёт заявки и клиентов.'));
-      return () => ({ full_name: name.value, login: login.value, password: pass.value, role: role.value, phone: phone.value, active: active.checked });
+        h('h3', { class: 'sec' }, 'Какие разделы видит'), box,
+        h('div', { class: 'hint' }, 'Должность отмечает разделы по умолчанию, дальше меняйте галочки как нужно. Мастер в любом случае не видит данные клиента.'));
+      return () => ({ full_name: name.value, login: login.value, password: pass.value, role: role.value, phone: phone.value, active: active.checked, sections: [...chosen] });
     }, async (d) => { if (u) await api(`/users/${u.id}`, 'PUT', d); else await api('/users', 'POST', d); toast('Сохранено'); await loadMeta(); renderUsers(); });
-    view.replaceChildren(h('h1', {}, 'Доступ в CRM'), h('p', { class: 'sub-title' }, 'Логины сотрудников. Каждая роль видит только свою работу.'),
+    view.replaceChildren(h('h1', {}, 'Доступ в CRM'), h('p', { class: 'sub-title' }, 'Логины сотрудников и какие разделы CRM открыты каждому.'),
       h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: () => edit(null) }, '+ Пользователь')),
-      h('div', { class: 'card' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Имя'), h('th', {}, 'Роль'), h('th', {}, 'Логин'), h('th', {}, 'Телефон'), h('th', {}, ''))),
-        h('tbody', {}, list.map((u) => h('tr', { class: `clickable${u.active ? '' : ' off'}`, onclick: () => edit(u) }, h('td', {}, h('b', {}, u.full_name)), h('td', {}, u.role_label), h('td', {}, u.login), h('td', {}, u.phone),
+      h('div', { class: 'card' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Имя'), h('th', {}, 'Должность'), h('th', {}, 'Разделы'), h('th', {}, 'Логин'), h('th', {}, 'Телефон'), h('th', {}, ''))),
+        h('tbody', {}, list.map((u) => h('tr', { class: `clickable${u.active ? '' : ' off'}`, onclick: () => edit(u) }, h('td', {}, h('b', {}, u.full_name)), h('td', {}, u.role_label), h('td', { class: 'muted' }, u.role === 'director' ? 'все' : u.sections.map((k) => SEC_SHORT[k] ?? k).join(', ')), h('td', {}, u.login), h('td', {}, u.phone),
           h('td', {}, u.active ? '' : h('span', { class: 'badge' }, 'отключён'))))))));
   }
 

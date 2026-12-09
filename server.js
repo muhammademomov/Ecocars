@@ -4,7 +4,7 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { demoState, loadDemo, clearDemo } from './demo.js';
 import { serviceRoutes } from './service.js';
-import { currentUser, legacyRoles } from './auth.js';
+import { currentUser, legacySections, can } from './auth.js';
 import { openDb, UNITS, lineCost, convert, unitCostAt, ORDER_STATUSES, PAYMENT_KINDS, VACATION_KINDS, CASH_METHODS, CASH_CATEGORIES, ASSET_CATEGORIES } from './db.js';
 
 const PUBLIC = join(fileURLToPath(new URL('.', import.meta.url)), 'public');
@@ -1297,10 +1297,11 @@ export function createApp(db) {
         for (const [method, re, handler, roleList] of routes) {
           const m = re.exec(pathname);
           if (method !== req.method || !m) continue;
-          // Вход обязателен для всего, кроме страницы входа; у каждой роли свои разделы.
+          // Вход обязателен для всего, кроме страницы входа; каждому открыты только отмеченные разделы.
           if (roleList !== 'public') {
             if (!me) throw new HttpError(401, 'Требуется вход', 'auth');
-            if (!(roleList ?? legacyRoles(pathname)).includes(me.role)) throw new HttpError(403, 'Нет доступа к этому разделу');
+            const keys = roleList ?? legacySections(pathname);
+            if (keys !== 'any' && !keys.some((k) => can(me, k))) throw new HttpError(403, 'Нет доступа к этому разделу');
           }
           // Запросы с телом принимаются только как JSON: обычная HTML-форма с чужого сайта сюда ничего не отправит.
           if (Number(req.headers['content-length'] ?? 0) > 0 && !String(req.headers['content-type'] ?? '').includes('application/json')) throw new HttpError(415, 'Нужен JSON');

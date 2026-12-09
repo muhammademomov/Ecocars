@@ -41,7 +41,22 @@ export const STATUS_OWNER = {
 };
 // Статусы оплаты в кассе и категория прихода для каждого.
 export const PAY_STATUSES = { prepay: 'Предоплата за ремонт', extra_pay: 'Доплата за запчасти', final_pay: 'Оплата за ремонт' };
-export const ROLES = { director: 'Директор', admin: 'Администратор', master: 'Мастер', cashier: 'Кассир' };
+export const ROLES = { director: 'Главный админ', admin: 'Администратор', master: 'Мастер', cashier: 'Кассир' };
+// Разделы CRM. Главный админ видит всё и сам отмечает галочками, какие разделы открыты каждому сотруднику.
+export const SECTIONS = {
+  dashboard: 'Дашборд',
+  repairs: 'Заявки: создать, вести, звонить клиенту, договор',
+  clients: 'Клиенты',
+  sms: 'SMS клиентам',
+  master: 'Работа мастера: только свои машины, без данных клиента',
+  topay: 'Приём оплаты по заявкам',
+  cash: 'Касса: ПКО, РКО, банки и счета',
+  reports: 'Бухгалтерия: ОПиУ, ДДС, баланс, основные средства',
+  staff: 'Сотрудники, зарплата, работа мастеров',
+  access: 'Доступ в CRM и настройки',
+};
+// Что отмечено по умолчанию, когда выбирают должность.
+export const ROLE_SECTIONS = { director: Object.keys(SECTIONS), admin: ['repairs', 'clients', 'sms'], cashier: ['topay', 'cash'], master: ['master'] };
 
 export const ASSET_CATEGORIES = ['Оборудование', 'Транспорт', 'Компьютеры и техника', 'Мебель и инвентарь', 'Здания и помещения', 'Прочее'];
 
@@ -379,6 +394,7 @@ export function openDb(file = process.env.DB_FILE || 'data/ecocars.db') {
     CREATE INDEX IF NOT EXISTS repairs_master ON repairs(master_id);
   `);
   migrate(db);
+  if (!hasColumn(db, 'users', 'sections')) db.exec('ALTER TABLE users ADD COLUMN sections TEXT');
   if (!hasColumn(db, 'cash_entries', 'repair_id')) db.exec('ALTER TABLE cash_entries ADD COLUMN repair_id INTEGER REFERENCES repairs(id) ON DELETE SET NULL');
   return db;
 }
