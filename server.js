@@ -1,16 +1,17 @@
 import { createServer } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { demoState, loadDemo, clearDemo } from './demo.js';
+import { serviceRoutes } from './service.js';
+import { currentUser, legacyRoles } from './auth.js';
 import { openDb, UNITS, lineCost, convert, unitCostAt, ORDER_STATUSES, PAYMENT_KINDS, VACATION_KINDS, CASH_METHODS, CASH_CATEGORIES, ASSET_CATEGORIES } from './db.js';
 
 const PUBLIC = join(fileURLToPath(new URL('.', import.meta.url)), 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 
 class Reply {
-  constructor(status, body) { this.status = status; this.body = body; }
+  constructor(status, body, headers = {}) { this.status = status; this.body = body; this.headers = headers; }
 }
 
 class HttpError extends Error {
@@ -37,20 +38,6 @@ const unit = (v) => {
 // Заявка со склада ушла, когда доставлена; пока она новая или на складе, товар в резерве.
 const SHIPPED = ['delivered'];
 const RESERVED = ['new', 'warehouse'];
-
-// Если заданы AUTH_USER и AUTH_PASS, всё приложение закрывается входом по паролю.
-const safeEqual = (a, b) => {
-  const x = Buffer.from(a); const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-};
-function authorized(req) {
-  const { AUTH_USER, AUTH_PASS } = process.env;
-  if (!AUTH_PASS) return true;
-  const m = /^Basic (.+)$/.exec(req.headers.authorization ?? '');
-  if (!m) return false;
-  const [user, ...rest] = Buffer.from(m[1], 'base64').toString().split(':');
-  return safeEqual(user, AUTH_USER ?? 'admin') && safeEqual(rest.join(':'), AUTH_PASS);
-}
 
 const addDays = (date, n) => {
   const d = new Date(`${date}T00:00:00Z`);
@@ -612,7 +599,7 @@ export function createApp(db) {
   // Оплаты заказчиков (приход) погашают дебиторку; закупка сырья идёт в запасы, а не в расходы.
   const RAW_PURCHASE = 'Закупка сырья';
   const ASSET_PURCHASE = 'Покупка основных средств';
-  const isCustomerPayment = (e) => e.kind === 'income' && (CUSTOMER_PAYMENT.includes(e.category) || (!e.category && e.customer_id));
+  const isCustomerPayment = (e) => e.kind === 'income' && !e.repair_id && (CUSTOMER_PAYMENT.includes(e.category) || (!e.category && e.customer_id));
   const group = (list, key, val) => {
     const m = new Map();
     for (const x of list) m.set(key(x), (m.get(key(x)) ?? 0) + val(x));
@@ -642,10 +629,16 @@ export function createApp(db) {
     const orders = db.prepare("SELECT * FROM orders WHERE status = 'delivered' AND delivered_at BETWEEN ? AND ?").all(from, to);
     const entries = db.prepare('SELECT * FROM cash_entries WHERE entry_date BETWEEN ? AND ?').all(from, to);
     const assets = db.prepare('SELECT * FROM fixed_assets').all();
-    const revenue = orders.reduce((t, o) => t + cents(o.quantity * o.price), 0);
+    // Сервис: выручка признаётся, когда заявка завершена (работы и запчасти по накладной). Оплаты по заявкам идут отдельно.
+    const repairs = db.prepare("SELECT id FROM repairs WHERE status IN ('closed', 'issued') AND closed_at BETWEEN ? AND ?").all(from, to);
+    const repairLines = repairs.length ? db.prepare(`SELECT kind, quantity, price FROM repair_items WHERE stage <> 'parts_pending' AND repair_id IN (${repairs.map((r) => r.id).join(',')})`).all() : [];
+    const serviceWorks = repairLines.filter((l) => l.kind === 'work').reduce((t, l) => t + cents(l.quantity * l.price), 0);
+    const serviceParts = repairLines.filter((l) => l.kind === 'part').reduce((t, l) => t + cents(l.quantity * l.price), 0);
+    const repairPayments = entries.filter((e) => e.kind === 'income' && e.repair_id).reduce((t, e) => t + e.amount_tjs, 0);
+    const revenue = orders.reduce((t, o) => t + cents(o.quantity * o.price), 0) + serviceWorks + serviceParts;
     const cogs = orders.reduce((t, o) => t + o.quantity * (o.unit_cost ?? uc.unitCost(o.product_id)), 0);
     const customerPayments = entries.filter(isCustomerPayment).reduce((t, e) => t + e.amount_tjs, 0);
-    const otherIncome = group(entries.filter((e) => e.kind === 'income' && !isCustomerPayment(e)), (e) => e.category || 'Прочий приход', (e) => e.amount_tjs);
+    const otherIncome = group(entries.filter((e) => e.kind === 'income' && !isCustomerPayment(e) && !e.repair_id), (e) => e.category || 'Прочий приход', (e) => e.amount_tjs);
     const expenses = entries.filter((e) => e.kind === 'expense');
     const purchases = expenses.filter((e) => e.category === RAW_PURCHASE).reduce((t, e) => t + e.amount_tjs, 0);
     const assetPurchases = expenses.filter((e) => e.category === ASSET_PURCHASE).reduce((t, e) => t + e.amount_tjs, 0);
@@ -663,7 +656,7 @@ export function createApp(db) {
     const otherTotal = otherIncome.reduce((t, l) => t + l.amount, 0);
     const gross = revenue - cogs;
     const operating = gross - opexTotal;
-    return { orders, entries, revenue, cogs, gross, opex, opexTotal, operating, otherIncome, otherTotal, net: operating + otherTotal, customerPayments, purchases, assetPurchases, depreciation, writeOff, invAdj };
+    return { repairs, serviceWorks, serviceParts, repairPayments, orders, entries, revenue, cogs, gross, opex, opexTotal, operating, otherIncome, otherTotal, net: operating + otherTotal, customerPayments, purchases, assetPurchases, depreciation, writeOff, invAdj };
   };
 
   const buildReports = (from, to) => {
@@ -676,8 +669,11 @@ export function createApp(db) {
       revenue: f.revenue, cogs: f.cogs, gross: f.gross, gross_margin: f.revenue ? f.gross / f.revenue : 0,
       opex: f.opex, opex_total: f.opexTotal, operating: f.operating,
       other_income: f.otherIncome, other_total: f.otherTotal, net: f.net, net_margin: f.revenue ? f.net / f.revenue : 0,
-      orders: f.orders.length,
-      revenue_by_product: group(f.orders, (o) => o.product_name, (o) => o.quantity * o.price),
+      orders: f.orders.length + f.repairs.length,
+      revenue_by_product: [
+        ...(f.serviceWorks ? [{ name: 'Ремонт: работы', amount: f.serviceWorks }] : []),
+        ...(f.serviceParts ? [{ name: 'Ремонт: запчасти', amount: f.serviceParts }] : []),
+        ...group(f.orders, (o) => o.product_name, (o) => o.quantity * o.price)],
     };
 
     // ДДС
@@ -698,6 +694,7 @@ export function createApp(db) {
     }).filter((m) => Math.abs(m.opening) > 0.005 || m.income || m.expense || Math.abs(m.transfers) > 0.005 || Math.abs(m.balance) > 0.005);
     const opening = byAccount.reduce((t, m) => t + m.opening, 0);
     const inflows = [
+      ...(f.repairPayments ? [{ name: 'Оплаты клиентов за ремонт', amount: f.repairPayments }] : []),
       ...(f.customerPayments ? [{ name: 'Оплаты от заказчиков', amount: f.customerPayments }] : []),
       ...f.otherIncome.filter((l) => !l.noncash),
     ];
@@ -709,7 +706,7 @@ export function createApp(db) {
     const inTotal = inflows.reduce((t, l) => t + l.amount, 0);
     const outTotal = outflows.reduce((t, l) => t + l.amount, 0);
     // Сверка прибыли с денежным потоком (косвенный метод): прибыль − рост дебиторки − рост запасов.
-    const deltaReceivable = f.revenue - f.customerPayments;
+    const deltaReceivable = f.revenue - f.customerPayments - f.repairPayments;
     const deltaInventory = f.purchases - f.cogs;
     const noncash = f.depreciation + f.writeOff - f.invAdj; // неденежные: амортизация, списания, недостача (излишек вычитается)
     const operatingCash = f.net + noncash - deltaReceivable - deltaInventory;
@@ -739,8 +736,17 @@ export function createApp(db) {
     const fixedCost = live.reduce((t, a) => t + a.cost, 0);
     const fixedDep = live.reduce((t, a) => t + accumulatedAt(a, today), 0);
     const fixedAssets = fixedCost - fixedDep;
-    const receivable = receivableOrders;
-    const advances = advancesOrders;
+    // Сервис: долг клиента по завершённой заявке — дебиторка; оплата вперёд (заявка ещё не завершена) — аванс.
+    let repairReceivable = 0; let repairAdvances = 0;
+    for (const r of db.prepare('SELECT id, status, closed_at FROM repairs').all()) {
+      const paidR = db.prepare("SELECT COALESCE(SUM(amount_tjs), 0) AS s FROM cash_entries WHERE repair_id = ? AND kind = 'income' AND entry_date <= ?").get(r.id, today).s;
+      const done = ['closed', 'issued'].includes(r.status) && r.closed_at <= today;
+      const earned = done ? db.prepare("SELECT COALESCE(SUM(quantity * price), 0) AS s FROM repair_items WHERE repair_id = ? AND stage <> 'parts_pending'").get(r.id).s : 0;
+      const diff = cents(paidR - earned);
+      if (diff > 0) repairAdvances += diff; else repairReceivable -= diff;
+    }
+    const receivable = receivableOrders + repairReceivable;
+    const advances = advancesOrders + repairAdvances;
     const assetsTotal = cash + receivable + rawStock + finished + fixedAssets;
     const retained = all.net;
     const balance = {
@@ -1174,6 +1180,7 @@ export function createApp(db) {
     ['PUT', /^\/api\/cash\/(\d+)$/, ([id], body) => tx(() => {
       const e = db.prepare('SELECT * FROM cash_entries WHERE id = ?').get(id);
       if (!e) throw new HttpError(404, 'Ордер не найден');
+      if (e.repair_id) throw new HttpError(409, `Это оплата по заявке №${e.repair_id}: её нельзя изменить. Если ошиблись, директор может удалить ордер, и кассир примет оплату заново`);
       const f = cashFields(body, e.kind, e);
       if (e.kind === 'expense') ensureFunds(db.prepare('SELECT * FROM accounts WHERE id = ?').get(f.account_id), f.amount, f.entry_date, { entryId: e.id }, body);
       const plan = planAllocations(e.kind, f, body, Number(id));
@@ -1182,7 +1189,9 @@ export function createApp(db) {
       saveAllocations(Number(id), plan);
       return cashView(db.prepare('SELECT * FROM cash_entries WHERE id = ?').get(id));
     })],
-    ['DELETE', /^\/api\/cash\/(\d+)$/, ([id]) => {
+    ['DELETE', /^\/api\/cash\/(\d+)$/, ([id], _, __, me) => {
+      const e = db.prepare('SELECT repair_id FROM cash_entries WHERE id = ?').get(id);
+      if (e?.repair_id && me.role !== 'director') throw new HttpError(403, 'Оплату по заявке может удалить только директор');
       db.prepare('DELETE FROM cash_entries WHERE id = ?').run(id);
       return new Reply(204, null);
     }],
@@ -1271,31 +1280,38 @@ export function createApp(db) {
       return new Reply(204, null);
     }],
   ];
+  routes.push(...serviceRoutes({ db, tx, HttpError, Reply, str, num, date, todayStr, cents, insertCash, cashFields }));
 
   return async (req, res) => {
     const send = (status, data, headers = {}) => {
+      headers = { 'Cache-Control': 'no-store', ...headers };
       if (data === null) { res.writeHead(status, headers); return res.end(); }
       const isJson = typeof data !== 'string' && !Buffer.isBuffer(data);
       res.writeHead(status, { 'Content-Type': isJson ? 'application/json; charset=utf-8' : headers['Content-Type'], ...headers });
       res.end(isJson ? JSON.stringify(data) : data);
     };
     try {
-      if (!authorized(req)) {
-        return send(401, { error: 'Требуется вход' }, { 'WWW-Authenticate': 'Basic realm="Merosi Sino CRM", charset="UTF-8"' });
-      }
       const { pathname, searchParams } = new URL(req.url, 'http://x');
       if (pathname.startsWith('/api/')) {
-        for (const [method, re, handler] of routes) {
+        const me = currentUser(db, req);
+        for (const [method, re, handler, roleList] of routes) {
           const m = re.exec(pathname);
           if (method !== req.method || !m) continue;
+          // Вход обязателен для всего, кроме страницы входа; у каждой роли свои разделы.
+          if (roleList !== 'public') {
+            if (!me) throw new HttpError(401, 'Требуется вход', 'auth');
+            if (!(roleList ?? legacyRoles(pathname)).includes(me.role)) throw new HttpError(403, 'Нет доступа к этому разделу');
+          }
+          // Запросы с телом принимаются только как JSON: обычная HTML-форма с чужого сайта сюда ничего не отправит.
+          if (Number(req.headers['content-length'] ?? 0) > 0 && !String(req.headers['content-type'] ?? '').includes('application/json')) throw new HttpError(415, 'Нужен JSON');
           let body = {};
           if (req.method === 'POST' || req.method === 'PUT') {
             const chunks = [];
             for await (const c of req) chunks.push(c);
             try { body = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch { throw new HttpError(400, 'Некорректный JSON'); }
           }
-          const out = handler(m.slice(1), body, searchParams);
-          return out instanceof Reply ? send(out.status, out.body) : send(200, out);
+          const out = await handler(m.slice(1), body, searchParams, me, req);
+          return out instanceof Reply ? send(out.status, out.body, out.headers) : send(200, out);
         }
         throw new HttpError(404, 'Не найдено');
       }
@@ -1315,5 +1331,5 @@ export function createApp(db) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT) || 3000;
-  createServer(createApp(openDb())).listen(port, '0.0.0.0', () => console.log(`Мероси Сино CRM: http://localhost:${port}`));
+  createServer(createApp(openDb())).listen(port, '0.0.0.0', () => console.log(`EcoCars CRM: http://localhost:${port}`));
 }

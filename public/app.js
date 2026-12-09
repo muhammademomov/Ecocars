@@ -1,3 +1,5 @@
+import { initService } from './service.js';
+
 const CURRENCY = 'сомони';
 const $ = (sel) => document.querySelector(sel);
 const view = $('#view');
@@ -37,6 +39,7 @@ async function api(path, method = 'GET', body) {
   });
   if (res.status === 204) return null;
   const data = await res.json();
+  if (res.status === 401 && data.code === 'auth' && !path.startsWith('/auth/')) { location.reload(); }
   if (!res.ok) { const err = new Error(data.error || 'Ошибка запроса'); err.code = data.code; throw err; }
   return data;
 }
@@ -1120,7 +1123,8 @@ const moneyIn = (n, c) => `${fmt(n)} ${cur(c)}`;
 const cashSum = (list) => list.reduce((t, e) => t + signed(e), 0);
 
 async function renderCash() {
-  const [entries, customers, orders, employees, meta, accounts, transfers, rates] = await Promise.all(['/cash', '/customers', '/orders', '/employees', '/cash/meta', '/accounts', '/transfers', '/rates'].map((p) => api(p)));
+  const optional = ['/customers', '/orders', '/employees']; // у кассира нет доступа к продажам и сотрудникам: там будут пустые списки
+  const [entries, customers, orders, employees, meta, accounts, transfers, rates] = await Promise.all(['/cash', '/customers', '/orders', '/employees', '/cash/meta', '/accounts', '/transfers', '/rates'].map((p) => (optional.includes(p) ? (me?.role === 'director' ? api(p).catch(() => []) : []) : api(p))));
   cashMeta = meta;
   const people = [...new Set([...orders.map((o) => o.manager), ...entries.map((e) => e.responsible), ...employees.filter((e) => e.status === 'active').map((e) => e.full_name)])]
     .filter(Boolean).sort((a, b) => a.localeCompare(b, 'ru'));
@@ -1566,7 +1570,7 @@ async function renderReport(kind) {
   const name = REPORTS.find(([k]) => k === kind);
   view.replaceChildren(
     h('h1', {}, { pnl: 'ОПиУ: отчёт о прибылях и убытках', cashflow: 'ДДС: движение денежных средств', balance: 'Баланс' }[kind]),
-    h('p', { class: 'sub-title' }, `${name[2]}. Суммы в ${CURRENCY}. Все три отчёта считаются из одних и тех же данных: заявок, кассы, производства и склада.`),
+    h('p', { class: 'sub-title' }, `${name[2]}. Суммы в ${CURRENCY}. Все три отчёта считаются из одних и тех же данных: заявок и кассы.`),
     tabs, periodBar, ...body);
 }
 
@@ -2170,23 +2174,54 @@ function addExportButton(name) {
   h1.append(h('button', { class: 'export-btn', type: 'button', title: 'Скачать таблицу в Excel (то, что сейчас на экране)', onclick: () => exportPage(name) }, '⬇ Скачать'));
 }
 
+const svc = initService({ h, api, toast, openForm, field, confirmDialog, money, fmt, fmtDate, today, view, dialog });
+Object.assign(pages, svc.pages);
+let me = null;
+const HOME = { director: 'dashboard', admin: 'repairs', cashier: 'topay', master: 'master' };
+// Какие страницы открыты каждой роли (сервер всё равно проверяет права сам).
+const ALLOWED = {
+  admin: ['repairs', 'clients', 'sms'],
+  cashier: ['topay', 'cash', 'accounts'],
+  master: ['master'],
+};
+const allowed = (name) => me.role === 'director' ? name !== 'master' : (ALLOWED[me.role] ?? []).includes(name);
+
 async function route() {
-  const raw = location.hash.replace('#/', '') || 'dashboard';
-  const name = raw === 'orders' ? 'sales' : raw; // ссылка из прошлой версии, когда раздел назывался «Заявки»
-  const page = pages[name] ?? pages.dashboard;
-  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === (pages[name] ? name : 'dashboard')));
+  const raw = location.hash.replace('#/', '') || HOME[me.role];
+  const name = pages[raw] && allowed(raw) ? raw : HOME[me.role];
+  const page = pages[name];
+  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === name));
   document.querySelector(`nav a.active`)?.closest('.sect')?.classList.add('open'); // раздел с открытой страницей раскрыт
-  try { await page(); addExportButton(pages[name] ? name : 'dashboard'); } catch (e) { view.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, e.message))); }
+  try { await page(); addExportButton(name); } catch (e) { view.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, e.message))); }
 }
 
 document.querySelectorAll('nav .group').forEach((g) => g.addEventListener('click', () => g.parentElement.classList.toggle('open')));
-window.addEventListener('hashchange', route);
-dialog.addEventListener('close', () => { if (!dialog.open) dialog.classList.remove('wide'); });
-units = await api('/units');
-orderStatuses = await api('/orders/statuses');
-hrKinds = await api('/hr/kinds');
-cashMeta = await api('/cash/meta');
-route();
+dialog.addEventListener('close', () => { if (!dialog.open) dialog.classList.remove('wide', 'master-dlg'); });
+
+async function boot(user) {
+  me = user;
+  svc.setUser(user);
+  document.body.classList.remove('login-mode');
+  document.body.dataset.role = me.role;
+  document.querySelectorAll('[data-roles]').forEach((el) => { el.hidden = !el.dataset.roles.split(' ').includes(me.role); });
+  $('#me').replaceChildren(h('div', { class: 'me-name' }, me.full_name, h('small', {}, me.role_label)),
+    h('button', { class: 'link', onclick: () => svc.changePassword() }, 'Сменить пароль'),
+    h('button', { class: 'link', onclick: async () => { await api('/auth/logout', 'POST', {}); location.hash = ''; location.reload(); } }, 'Выйти'));
+  const meta = await svc.loadMeta();
+  $('#brand-name').textContent = meta.company_name;
+  if (['director', 'cashier'].includes(me.role)) cashMeta = await api('/cash/meta');
+  if (me.role === 'director') { hrKinds = await api('/hr/kinds'); units = await api('/units'); orderStatuses = await api('/orders/statuses'); drawDemo(); }
+  window.addEventListener('hashchange', () => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); route(); });
+  await route();
+  // Уведомления: раз в 20 секунд проверяем, не появилось ли новых задач; экран мастера и кассы обновляется сам.
+  const refresh = () => { const cur = location.hash.replace('#/', '') || HOME[me.role]; if (['master', 'topay', 'repairs'].includes(cur) && !dialog.open) route(); };
+  svc.pollTasks();
+  setInterval(() => svc.pollTasks(refresh), 20000);
+}
+
+const state = await api('/auth/state');
+if (state.user) boot(state.user);
+else svc.renderLogin(state, (u) => boot(u));
 
 // Демо-данные: кнопка видна, пока база пуста; после загрузки появляется «Удалить демо-данные».
 async function drawDemo() {
@@ -2196,7 +2231,6 @@ async function drawDemo() {
     box.replaceChildren(h('div', { class: 'hint' }, st.empty ? 'Пока всё пусто. Можно посмотреть, как это выглядит с примерами.' : 'Можно добавить примеры (ваши записи не тронем).'),
       h('button', { class: 'primary', onclick: async () => { try { await api('/demo', 'POST'); toast('Демо-данные добавлены'); location.reload(); } catch (e) { toast(e.message); } } }, 'Заполнить демо-данными'));
   } else {
-    box.replaceChildren(h('button', { onclick: () => confirmDialog('Удалить демо-данные? Ваши собственные записи останутся.', async () => { await api('/demo', 'DELETE'); toast('Демо-данные удалены'); location.reload(); }) }, 'Удалить демо-данные'));
+    box.replaceChildren(h('div', { class: 'hint' }, `Демо-входы: ${st.logins}`), h('button', { onclick: () => confirmDialog('Удалить демо-данные и демо-сотрудников? Ваши собственные записи останутся.', async () => { await api('/demo', 'DELETE'); toast('Демо-данные удалены'); location.reload(); }) }, 'Удалить демо-данные'));
   }
 }
-drawDemo();

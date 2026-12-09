@@ -3,24 +3,12 @@
 // корректировка склада) не должна менять «Капитал и начальные вложения»: он нужен только для остатков на начало учёта.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { openDb } from '../db.js';
-import { createApp } from '../server.js';
+import { start } from './helpers.js';
 
 function rng(seed) { let s = seed >>> 0; return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296); }
 const todayStr = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(new Date());
 const shift = (day, n) => { const d = new Date(`${day}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 
-async function start() {
-  const server = createServer(createApp(openDb(':memory:')));
-  await new Promise((r) => server.listen(0, r));
-  const base = `http://localhost:${server.address().port}`;
-  const call = async (path, method = 'GET', body) => {
-    const res = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
-    return { status: res.status, data: res.status === 204 ? null : await res.json() };
-  };
-  return { call, close: () => server.close() };
-}
 
 const SEEDS = process.env.FUZZ_SEEDS ? Array.from({ length: Number(process.env.FUZZ_SEEDS) }, (_, i) => 5000 + i) : [1, 2, 3, 5, 7, 11, 13, 21, 42, 99, 123, 2024, 31, 64, 77, 1001];
 for (const seed of SEEDS) {

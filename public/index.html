@@ -3,51 +3,52 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Мероси Сино — CRM</title>
+  <title>EcoCars — CRM</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <aside class="sidebar">
-    <div class="brand">Мероси Сино<small>CRM</small></div>
+    <div class="brand"><span id="brand-name">EcoCars</span><small>CRM автосервиса</small></div>
     <nav>
-      <a href="#/dashboard" data-route="dashboard">Дашборд</a>
-      <section class="sect" data-sect="stock">
-        <button type="button" class="group">Склад</button>
+      <a href="#/dashboard" data-route="dashboard" data-roles="director">Дашборд</a>
+      <section class="sect open" data-sect="service" data-roles="director admin">
+        <button type="button" class="group">Сервис</button>
         <div class="items">
-          <a href="#/materials" data-route="materials" class="sub">Сырьё</a>
-          <a href="#/products" data-route="products" class="sub">Продукты</a>
-          <a href="#/stock" data-route="stock" class="sub">Готовая продукция</a>
-          <a href="#/production" data-route="production" class="sub">Производство</a>
+          <a href="#/repairs" data-route="repairs" class="sub">Заявки <b class="nav-badge" data-badge="admin"></b></a>
+          <a href="#/clients" data-route="clients" class="sub">Клиенты</a>
+          <a href="#/sms" data-route="sms" class="sub">SMS</a>
         </div>
       </section>
-      <section class="sect" data-sect="sales">
-        <button type="button" class="group">Отдел продаж</button>
+      <section class="sect open" data-sect="till" data-roles="director cashier">
+        <button type="button" class="group">Касса</button>
         <div class="items">
-          <a href="#/sales" data-route="sales" class="sub">Заявки</a>
-          <a href="#/customers" data-route="customers" class="sub">Заказчики</a>
-          <a href="#/overdue" data-route="overdue" class="sub">Просрочки</a>
+          <a href="#/topay" data-route="topay" class="sub">К оплате <b class="nav-badge" data-badge="cashier"></b></a>
+          <a href="#/cash" data-route="cash" class="sub">ПКО и РКО</a>
+          <a href="#/accounts" data-route="accounts" class="sub">Банки и счета</a>
         </div>
       </section>
-      <section class="sect" data-sect="acc">
+      <section class="sect" data-sect="acc" data-roles="director">
         <button type="button" class="group">Бухгалтерия</button>
         <div class="items">
-          <a href="#/cash" data-route="cash" class="sub">Касса</a>
-          <a href="#/accounts" data-route="accounts" class="sub">Банки и счета</a>
-          <a href="#/assets" data-route="assets" class="sub">Основные средства</a>
           <a href="#/pnl" data-route="pnl" class="sub">ОПиУ</a>
           <a href="#/cashflow" data-route="cashflow" class="sub">ДДС</a>
           <a href="#/balance" data-route="balance" class="sub">Баланс</a>
+          <a href="#/assets" data-route="assets" class="sub">Основные средства</a>
         </div>
       </section>
-      <section class="sect" data-sect="hr">
-        <button type="button" class="group">HR отдел</button>
+      <section class="sect" data-sect="hr" data-roles="director">
+        <button type="button" class="group">Сотрудники</button>
         <div class="items">
-          <a href="#/employees" data-route="employees" class="sub">Сотрудники</a>
+          <a href="#/employees" data-route="employees" class="sub">Сотрудники и зарплата</a>
+          <a href="#/masters" data-route="masters" class="sub">Работа мастеров</a>
+          <a href="#/users" data-route="users" class="sub">Доступ в CRM</a>
+          <a href="#/settings" data-route="settings" class="sub">Настройки</a>
         </div>
       </section>
     </nav>
     <div id="demo" class="demo"></div>
+    <div id="me" class="me"></div>
   </aside>
   <main id="view"></main>
   <dialog id="dialog"></dialog>

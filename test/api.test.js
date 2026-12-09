@@ -1,19 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { openDb, lineCost } from '../db.js';
-import { createApp } from '../server.js';
+import { lineCost, openDb } from '../db.js';
+import { start } from './helpers.js';
 
-async function start() {
-  const server = createServer(createApp(openDb(':memory:')));
-  await new Promise((r) => server.listen(0, r));
-  const base = `http://localhost:${server.address().port}`;
-  const call = async (path, method = 'GET', body) => {
-    const res = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
-    return { status: res.status, data: res.status === 204 ? null : await res.json() };
-  };
-  return { call, close: () => server.close() };
-}
 
 test('lineCost конвертирует единицы', () => {
   assert.equal(lineCost(5, 'g', 'kg', 100), 0.5);
@@ -62,14 +51,12 @@ test('продукт: состав, себестоимость, защита с�
   } finally { close(); }
 });
 
-test('вход по паролю, если задан AUTH_PASS', async () => {
-  process.env.AUTH_USER = 'boss';
-  process.env.AUTH_PASS = 'secret';
-  const { call, close } = await start();
+test('без входа API закрыт', async () => {
+  const { anon, close } = await start();
   try {
-    const server = (await call('/api/units'));
-    assert.equal(server.status, 401);
-  } finally { delete process.env.AUTH_PASS; delete process.env.AUTH_USER; close(); }
+    assert.equal((await anon('/api/units')).status, 401);
+    assert.equal((await anon('/api/auth/state')).status, 200);
+  } finally { close(); }
 });
 
 test('производство: списание сырья, нехватка, отмена возвращает сырьё', async () => {
@@ -353,20 +340,22 @@ test('HR: сотрудник, выплаты, отпуск, основные с�
 test('демо-данные: загрузка в пустую базу и удаление только демо', async () => {
   const { call, close } = await start();
   try {
-    assert.deepEqual((await call('/api/demo')).data, { empty: true, loaded: false });
-    await call('/api/materials', 'POST', { name: 'Моё сырьё', unit: 'kg', initial_quantity: 1, price: 1 });
+    const st = (await call('/api/demo')).data;
+    assert.equal(st.empty, true);
+    assert.equal(st.loaded, false);
+    await call('/api/clients', 'POST', { last_name: 'Моев', first_name: 'Мой', phone: '900000001' });
     assert.equal((await call('/api/demo', 'POST')).status, 201);
     assert.equal((await call('/api/demo', 'POST')).status, 409);
-    assert.deepEqual((await call('/api/demo')).data, { empty: false, loaded: true });
-    assert.ok((await call('/api/materials')).data.length >= 6);
-    assert.ok((await call('/api/employees')).data.length >= 5);
-    const orders = (await call('/api/orders')).data;
-    assert.ok(orders.length >= 10);
+    const st2 = (await call('/api/demo')).data;
+    assert.equal(st2.loaded, true);
+    assert.match(st2.logins, /admin/);
+    assert.ok((await call('/api/repairs')).data.length >= 10);
+    assert.ok((await call('/api/users')).data.length >= 5);
     // свои записи не удаляются вместе с демо
     assert.equal((await call('/api/demo', 'DELETE')).status, 200);
-    assert.deepEqual((await call('/api/materials')).data.map((m) => m.name), ['Моё сырьё']);
-    assert.equal((await call('/api/employees')).data.length, 0);
-    assert.equal((await call('/api/orders')).data.length, 0);
+    assert.deepEqual((await call('/api/clients')).data.map((c) => c.last_name), ['Моев']);
+    assert.equal((await call('/api/repairs')).data.length, 0);
+    assert.deepEqual((await call('/api/users')).data.map((u) => u.login), ['boss']);
   } finally { close(); }
 });
 
@@ -989,13 +978,12 @@ test('касса: валюта выбирается в ордере, счёт «
 test('демо: добавляется, даже если свои записи с такими же названиями уже есть, и удаляется, не трогая свои', async () => {
   const { call, close } = await start();
   try {
-    await call('/api/materials', 'POST', { name: 'Тальк', unit: 'kg', initial_quantity: 5, price: 1 });
-    await call('/api/products', 'POST', { name: 'Витамин C 100 мг, 30 драже' });
-    await call('/api/customers', 'POST', { name: 'Аптека «Шифо»' });
+    await call('/api/clients', 'POST', { last_name: 'Олимов', first_name: 'Бехруз', phone: '900000002' });
+    await call('/api/cash', 'POST', { kind: 'expense', entry_date: '2026-10-02', category: 'Закупка запчастей', responsible: 'Я', method: 'cash', amount: 10, force: true });
     assert.equal((await call('/api/demo', 'POST')).status, 201);
-    assert.ok((await call('/api/materials')).data.some((m) => m.name === 'Тальк (демо)'));
+    assert.ok((await call('/api/clients')).data.filter((c) => c.last_name === 'Олимов').length >= 1);
     assert.equal((await call('/api/demo', 'DELETE')).status, 200);
-    assert.deepEqual((await call('/api/materials')).data.map((m) => m.name), ['Тальк']);
-    assert.equal((await call('/api/customers')).data.length, 1);
+    assert.equal((await call('/api/clients')).data.length, 1);
+    assert.equal((await call('/api/cash')).data.length, 1);
   } finally { close(); }
 });

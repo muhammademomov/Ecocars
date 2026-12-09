@@ -1,181 +1,157 @@
-import { lineCost, convert } from './db.js';
+import { hashPassword } from './auth.js';
+import { PAY_STATUSES } from './db.js';
 
-const TABLES = ['transfers', 'fixed_assets', 'cash_entries', 'employee_payments', 'employee_vacations', 'employee_assets', 'employees', 'orders', 'customers',
-  'production_run_items', 'production_runs', 'product_materials', 'products', 'materials', 'accounts'];
+// Демо-данные EcoCars: сотрудники, клиенты, машины и заявки во всех статусах, оплаты в кассе и расходы.
+// Добавляются к существующим записям; id запоминаются, чтобы «Удалить демо-данные» убрало именно их.
+const TABLES = ['sms_log', 'contracts', 'repair_log', 'repair_items', 'cash_entries', 'repairs', 'cars', 'clients', 'users'];
 
-const iso = (d) => d.toISOString().slice(0, 10);
-const ago = (n) => { const d = new Date(); d.setUTCDate(d.getUTCDate() - n); return iso(d); };
-
-const hasData = (db) => TABLES.filter((t) => t !== 'accounts').some((t) => db.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get());
 const meta = (db) => db.prepare("SELECT value FROM app_meta WHERE key = 'demo_ids'").get();
+const hasData = (db) => ['clients', 'repairs', 'cash_entries'].some((t) => db.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get());
+export const demoState = (db) => ({ empty: !hasData(db), loaded: !!meta(db), logins: meta(db) ? 'admin / kassa / master1 / master2, пароль 1111' : '' });
 
-export const demoState = (db) => ({ empty: !hasData(db), loaded: !!meta(db) });
+const stamp = (hoursAgo) => new Date(Date.now() - hoursAgo * 3600000).toISOString().slice(0, 19).replace('T', ' ');
+const day = (hoursAgo) => new Intl.DateTimeFormat('en-CA', { timeZone: process.env.BUSINESS_TZ || 'Asia/Dushanbe' }).format(new Date(Date.now() - hoursAgo * 3600000));
 
-// Демо-данные добавляются к существующим (не затирая их); id созданных записей запоминаются, чтобы удалить именно их.
 export function loadDemo(db) {
   const ids = Object.fromEntries(TABLES.map((t) => [t, []]));
-  const ins = (table, cols, vals) => {
-    const id = Number(db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...vals).lastInsertRowid);
+  const ins = (table, row) => {
+    const cols = Object.keys(row);
+    const id = Number(db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...Object.values(row)).lastInsertRowid);
     ids[table].push(id);
     return id;
   };
-
-  // если запись с таким названием уже есть (своя, не демо), демо-запись получает пометку, чтобы не упереться в уникальность
-  const free = (table, col, name) => {
-    let n = name;
-    for (let i = 1; db.prepare(`SELECT 1 FROM ${table} WHERE lower(${col}) = lower(?)`).get(n); i++) n = `${name} (демо${i > 1 ? ` ${i}` : ''})`;
-    return n;
+  const user = (login, full_name, role) => {
+    const ex = db.prepare('SELECT id FROM users WHERE login = ?').get(login);
+    return ex ? ex.id : ins('users', { login, full_name, role, password_hash: hashPassword('1111') });
   };
-
-  const mat = {};
-  for (const [key, name, unit, qty, price] of [
-    ['para', 'Парацетамол (субстанция)', 'kg', 120, 85], ['starch', 'Крахмал картофельный', 'kg', 300, 12],
-    ['talc', 'Тальк', 'kg', 60, 18], ['stear', 'Стеарат магния', 'kg', 25, 40],
-    ['box', 'Коробка картонная', 'pcs', 8000, 0.8], ['label', 'Этикетка', 'pcs', 10000, 0.15],
-    ['vitc', 'Аскорбиновая кислота', 'kg', 80, 55], ['sugar', 'Сахарная пудра', 'kg', 150, 9],
-  ]) mat[key] = ins('materials', ['name', 'unit', 'initial_quantity', 'quantity', 'price'], [free('materials', 'name', name), unit, qty, qty, price]);
-
-  const prod = {};
-  for (const [key, name, desc, recipe] of [
-    ['para', 'Парацетамол 500 мг, 10 таблеток', 'Упаковка: 10 таблеток по 500 мг', [['para', 5, 'g'], ['starch', 2, 'g'], ['talc', 0.3, 'g'], ['stear', 0.1, 'g'], ['box', 1, 'pcs'], ['label', 1, 'pcs']]],
-    ['vitc', 'Витамин C 100 мг, 30 драже', 'Банка: 30 драже', [['vitc', 3, 'g'], ['sugar', 12, 'g'], ['starch', 2, 'g'], ['box', 1, 'pcs'], ['label', 1, 'pcs']]],
-    ['pow', 'Порошок от простуды, саше', 'Коробка: 10 саше', [['para', 4, 'g'], ['vitc', 1, 'g'], ['sugar', 30, 'g'], ['box', 1, 'pcs'], ['label', 1, 'pcs']]],
-  ]) {
-    const pname = free('products', 'name', name);
-    prod[key] = { id: ins('products', ['name', 'description'], [pname, desc]), name: pname, recipe };
-    for (const [m, amount, unit] of recipe) ins('product_materials', ['product_id', 'material_id', 'amount', 'unit'], [prod[key].id, mat[m], amount, unit]);
-  }
-
-  // Выпуски списывают сырьё со склада так же, как обычное производство.
-  for (const [key, qty, days] of [['para', 2500, 100], ['vitc', 1400, 90], ['pow', 1000, 80], ['para', 500, 20], ['vitc', 100, 12], ['pow', 500, 5]]) {
-    const p = prod[key];
-    const run = ins('production_runs', ['product_id', 'product_name', 'quantity', 'produced_at', 'note'], [p.id, p.name, qty, ago(days), 'Демо-партия']);
-    for (const [m, amount, unit] of p.recipe) {
-      const row = db.prepare('SELECT * FROM materials WHERE id = ?').get(mat[m]);
-      const total = amount * qty;
-      db.prepare('UPDATE materials SET quantity = MAX(0, quantity - ?) WHERE id = ?').run(convert(total, unit, row.unit), row.id);
-      ins('production_run_items', ['run_id', 'material_id', 'material_name', 'amount', 'unit', 'material_unit', 'price', 'cost'],
-        [run, row.id, row.name, total, unit, row.unit, row.price, lineCost(total, unit, row.unit, row.price)]);
-    }
-  }
-
-  const cust = {};
-  for (const [key, name, person, phone, address, manager] of [
-    ['a1', 'Аптека «Шифо»', 'Рустам Джураев', '+992 900 11 22 33', 'Душанбе, ул. Рудаки 10', 'Алишер'],
-    ['a2', 'Аптека «Саломат»', 'Мадина Каримова', '+992 901 44 55 66', 'Худжанд, ул. Ленина 5', 'Нигора'],
-    ['a3', 'Сеть аптек «Дори»', 'Фируза Назарова', '+992 902 77 88 99', 'Душанбе, пр. Сомони 25', 'Фаррух'],
-    ['a4', 'Больница №3', 'Сухроб Расулов', '+992 903 12 34 56', 'Бохтар, ул. Мира 2', 'Алишер'],
-    ['a5', 'ООО «Фармсервис»', 'Далер Саидов', '+992 904 98 76 54', 'Куляб, ул. Гафурова 14', 'Нигора'],
-  ]) { const cname = free('customers', 'name', name); cust[key] = { id: ins('customers', ['name', 'contact_person', 'phone', 'address', 'manager'], [cname, person, phone, address, manager]), name: cname }; }
-
-  const demoOrders = [];
-  // [заказчик, продукт, кол-во, цена, менеджер, статус доставки, дней назад, льгота дней]
-  for (const [c, p, qty, price, manager, status, back, grace] of [
-    ['a1', 'para', 500, 6.5, 'Алишер', 'delivered', 40, 14], ['a1', 'vitc', 300, 11, 'Алишер', 'delivered', 45, 30],
-    ['a2', 'para', 400, 6.5, 'Нигора', 'delivered', 50, 30], ['a2', 'pow', 200, 9, 'Нигора', 'warehouse', 3, 14],
-    ['a3', 'vitc', 600, 10.5, 'Фаррух', 'delivered', 70, 30], ['a3', 'para', 1000, 6.2, 'Фаррух', 'delivered', 25, 14],
-    ['a4', 'pow', 150, 9.5, 'Алишер', 'delivered', 33, 21], ['a4', 'para', 250, 6.5, 'Алишер', 'new', 1, 0],
-    ['a5', 'vitc', 400, 11, 'Нигора', 'delivered', 18, 7], ['a5', 'pow', 300, 9, 'Фаррух', 'cancelled', 30, 0],
-    ['a3', 'pow', 500, 8.8, 'Фаррух', 'delivered', 60, 30], ['a1', 'pow', 100, 9, 'Алишер', 'warehouse', 2, 0],
-    ['a2', 'vitc', 120, 10.5, 'Нигора', 'warehouse', 1, 14],
-    ['a5', 'para', 150, 6.5, 'Нигора', 'delivered', 4, 0],
-  ]) demoOrders.push({ id: ins('orders', ['product_id', 'product_name', 'customer_id', 'customer', 'quantity', 'price', 'manager', 'status', 'sold_at', 'delivered_at', 'shipped_at', 'grace_days', 'note'],
-    [prod[p].id, prod[p].name, cust[c].id, cust[c].name, qty, price, manager, status, ago(back), status === 'delivered' ? ago(Math.max(0, back - 1)) : null,
-      status === 'delivered' ? ago(back) : null, grace, 'Демо']), c, total: qty * price, back, grace, status });
-
-  for (const [name, position, phone, hireAgo, salary, wd, dismissedAgo] of [
-    ['Алишер Каримов', 'Начальник производства', '+992 900 00 11 11', 1000, 6500, 26, null],
-    ['Нигора Рахимова', 'Менеджер по продажам', '+992 901 00 22 22', 900, 4200, 22, null],
-    ['Фаррух Саидов', 'Менеджер по продажам', '+992 902 00 33 33', 400, 3800, 22, null],
-    ['Мадина Юсупова', 'Оператор линии', '+992 903 00 44 44', 250, 2600, 26, null],
-    ['Умед Холов', 'Кладовщик', '+992 904 00 55 55', 700, 2900, 26, null],
-    ['Саидджон Назаров', 'Водитель', '+992 905 00 66 66', 500, 2700, 26, 40],
-  ]) {
-    const id = ins('employees', ['full_name', 'position', 'phone', 'hire_date', 'dismissed_at', 'salary', 'work_days_month', 'vacation_days_year', 'note'],
-      [name, position, phone, ago(hireAgo), dismissedAgo ? ago(dismissedAgo) : null, salary, wd, 24, 'Демо']);
-    const daily = salary / wd;
-    for (const [from, to, days, kind] of [[60, 31, wd, 'salary'], [30, 1, wd - 2, 'salary']]) {
-      if (dismissedAgo && to < dismissedAgo) continue;
-      ins('employee_payments', ['employee_id', 'kind', 'period_from', 'period_to', 'days', 'amount', 'paid_at', 'note'],
-        [id, kind, ago(from), ago(to), days, Math.round(daily * days), ago(to), 'Демо']);
-    }
-  }
-  // Касса: приход от заказчиков (агент = менеджер заказчика) и расходы с разных счетов.
-  // Счета: обычные уже есть в системе, добавляем долларовый и его курс (9,22 сомони за 1 доллар)
-  const acc = Object.fromEntries(db.prepare('SELECT id, key FROM accounts WHERE key IS NOT NULL').all().map((a) => [a.key, a.id]));
-  acc.usd = ins('accounts', ['name', 'bank', 'kind', 'currency'], [free('accounts', 'name', 'Алиф USD (демо)'), 'Алиф', 'bank', 'USD']);
-  db.prepare("INSERT INTO exchange_rates (currency, rate, updated_at) VALUES ('USD', 9.22, ?) ON CONFLICT(currency) DO UPDATE SET rate = excluded.rate").run(iso(new Date()));
-  let pko = 0; let rko = 0;
-  const cashRow = (kind, back, category, description, counterparty, customerKey, responsible, method, amountIn, rate = 1) => {
-    const number = kind === 'income' ? `ПКО-${String(++pko).padStart(4, '0')}` : `РКО-${String(++rko).padStart(4, '0')}`;
-    const amountTjs = Math.round(amountIn * rate * 100) / 100;
-    const amount = amountTjs; // для распределения по заявкам и для сомонёвых счетов
-    const cashId = ins('cash_entries', ['kind', 'number', 'entry_date', 'category', 'description', 'counterparty', 'customer_id', 'responsible', 'method', 'account_id', 'rate', 'amount', 'amount_tjs'],
-      [kind, number, ago(back), category, description, counterparty, customerKey ? cust[customerKey].id : null, responsible, db.prepare('SELECT key FROM accounts WHERE id = ?').get(acc[method])?.key ?? `acc${acc[method]}`, acc[method], rate, amountIn, amountTjs]);
-    if (kind === 'income' && customerKey) { // оплата гасит заявки заказчика от старых к новым
-      let left = amount;
-      const open = demoOrders.filter((o) => o.c === customerKey && o.status !== 'cancelled').sort((a, b) => b.back - a.back);
-      for (const o of open) {
-        const taken = db.prepare('SELECT COALESCE(SUM(amount), 0) AS s FROM cash_allocations WHERE order_id = ?').get(o.id).s;
-        const part = Math.min(left, o.total - taken);
-        if (part > 0.005) { db.prepare('INSERT INTO cash_allocations (cash_id, order_id, amount) VALUES (?, ?, ?)').run(cashId, o.id, part); left -= part; }
-        if (left <= 0.005) break;
-      }
-    }
+  const admin = user('admin', 'Мадина (демо)', 'admin');
+  const kassa = user('kassa', 'Нигина (демо)', 'cashier');
+  const m1 = user('master1', 'Бахтиёр (демо)', 'master');
+  const m2 = user('master2', 'Умед (демо)', 'master');
+  const names = { [admin]: 'Мадина (демо)', [kassa]: 'Нигина (демо)', [m1]: 'Бахтиёр (демо)', [m2]: 'Умед (демо)' };
+  const cashAcc = db.prepare("SELECT * FROM accounts WHERE kind = 'cash' AND currency = 'TJS' ORDER BY id LIMIT 1").get();
+  const bankAcc = db.prepare("SELECT * FROM accounts WHERE kind = 'bank' AND currency = 'TJS' ORDER BY id LIMIT 1").get() ?? cashAcc;
+  const nextNo = (kind) => {
+    const max = db.prepare('SELECT number FROM cash_entries WHERE kind = ?').all(kind).reduce((m, r) => Math.max(m, Number(r.number.split('-')[1]) || 0), 0);
+    return `${kind === 'income' ? 'ПКО' : 'РКО'}-${String(max + 1).padStart(4, '0')}`;
   };
-  cashRow('income', 35, 'Оплата от заказчика', 'Оплата за парацетамол сразу', cust.a1.name, 'a1', 'Алишер', 'cash', 3250);
-  cashRow('income', 30, 'Оплата от заказчика', 'Оплата по самой старой заявке', cust.a3.name, 'a3', 'Фаррух', 'amonatbonk', 4400);
-  cashRow('income', 22, 'Оплата от заказчика', 'Частичная оплата, остаток через месяц', cust.a2.name, 'a2', 'Нигора', 'alif', 1500);
-  cashRow('income', 12, 'Оплата от заказчика', 'Вторая оплата заказчика наличными', cust.a1.name, 'a1', 'Алишер', 'cash', 2000);
-  cashRow('income', 10, 'Оплата от заказчика', 'Частичная оплата, остаток в долг', cust.a4.name, 'a4', 'Алишер', 'dci', 800);
-  cashRow('income', 3, 'Оплата от заказчика', 'Оплата наличными при отгрузке', cust.a5.name, 'a5', 'Нигора', 'cash', 1200);
-  cashRow('income', 6, 'Оплата от заказчика', 'Оплата в долларах (300 USD по курсу 9,20)', cust.a2.name, 'a2', 'Нигора', 'usd', 300, 9.2);
-  // Перемещение из кассы на долларовый счёт по курсу 9,22
-  ins('transfers', ['number', 'entry_date', 'from_account_id', 'to_account_id', 'amount_from', 'amount_to', 'rate', 'tjs_value', 'responsible', 'note'],
-    ['ПРМ-0001', ago(8), acc.cash, acc.usd, 600, 65.08, 9.22, 600, 'Умед Холов', 'Положили часть кассы на долларовый счёт']);
-  cashRow('expense', 32, 'Закупка сырья', 'Парацетамол (субстанция), 50 кг', 'Поставщик «Хим-Трейд»', null, 'Алишер', 'amonatbonk', 4250);
-  cashRow('expense', 28, 'Аренда', 'Аренда склада за месяц', 'ИП Рахмонов', null, 'Умед', 'cash', 1800);
-  cashRow('expense', 15, 'Транспорт', 'Доставка заказа в Худжанд', 'Транспортная компания', null, 'Фаррух', 'alif', 350);
-  cashRow('expense', 9, 'Коммунальные услуги', 'Электричество и вода', '', null, 'Умед', 'dci', 640);
-  cashRow('expense', 4, 'Зарплата', 'Аванс сотрудникам', '', null, 'Нигора', 'cash', 3000);
-  cashRow('expense', 1, 'Ремонт и обслуживание', 'Ремонт упаковочной линии', 'Мастерская «Сармаст»', null, 'Алишер', 'cash', 900);
-  // Основные средства: годовой процент амортизации разный по видам
-  for (const [name, category, inv, backDays, cost, rate, who] of [
-    ['Упаковочная линия', 'Оборудование', 'ОС-001', 240, 12000, 10, 'Алишер Каримов'],
-    ['Таблетпресс', 'Оборудование', 'ОС-002', 200, 9000, 12, 'Мадина Юсупова'],
-    ['Погрузчик-тележка', 'Складская техника', 'ОС-003', 300, 1500, 20, 'Умед Холов'],
-    ['Ноутбук Lenovo', 'Компьютеры и техника', 'ОС-004', 280, 3500, 25, 'Алишер Каримов'],
-    ['Автомобиль (грузовой)', 'Транспорт', 'ОС-005', 330, 25000, 15, 'Саидджон Назаров'],
-  ]) ins('fixed_assets', ['name', 'category', 'inventory_no', 'purchase_date', 'cost', 'depreciation_rate', 'responsible', 'note'], [name, category, inv, ago(backDays), cost, rate, who, 'Демо']);
+  const cash = (kind, acc, amount, hoursAgo, category, counterparty, responsible, extra = {}) => ins('cash_entries', {
+    kind, number: nextNo(kind), entry_date: day(hoursAgo), category, description: extra.description ?? '', counterparty, responsible,
+    method: acc.key ?? `acc${acc.id}`, account_id: acc.id, rate: 1, amount, amount_tjs: amount, ...(extra.repair_id ? { repair_id: extra.repair_id } : {}),
+  });
 
-  const emp = db.prepare('SELECT id FROM employees ORDER BY id').all().map((r) => r.id);
-  const first = ids.employees;
-  ins('employee_payments', ['employee_id', 'kind', 'period_from', 'period_to', 'days', 'amount', 'paid_at', 'note'], [first[0], 'bonus', ago(30), ago(1), 0, 1500, ago(5), 'Премия за квартал']);
-  ins('employee_vacations', ['employee_id', 'kind', 'start_date', 'end_date', 'note'], [first[0], 'annual', ago(200), ago(187), 'Демо']);
-  ins('employee_vacations', ['employee_id', 'kind', 'start_date', 'end_date', 'note'], [first[1], 'annual', ago(100), ago(93), 'Демо']);
-  ins('employee_vacations', ['employee_id', 'kind', 'start_date', 'end_date', 'note'], [first[3], 'sick', ago(20), ago(16), 'Демо']);
-  ins('employee_assets', ['employee_id', 'name', 'inventory_no', 'value', 'issued_at'], [first[0], 'Ноутбук Lenovo', 'ИН-001', 7500, ago(600)]);
-  ins('employee_assets', ['employee_id', 'name', 'inventory_no', 'value', 'issued_at'], [first[1], 'Ноутбук HP', 'ИН-002', 6200, ago(400)]);
-  ins('employee_assets', ['employee_id', 'name', 'inventory_no', 'value', 'issued_at'], [first[1], 'Смартфон Samsung', 'ИН-003', 2500, ago(400)]);
-  ins('employee_assets', ['employee_id', 'name', 'inventory_no', 'value', 'issued_at'], [first[4], 'Погрузчик-тележка', 'ИН-004', 4000, ago(650)]);
-  ins('employee_assets', ['employee_id', 'name', 'inventory_no', 'value', 'issued_at', 'returned_at'], [first[5], 'Планшет', 'ИН-005', 3000, ago(480), ago(40)]);
-  void emp;
+  // Начальный остаток кассы и расходы месяца
+  cash('income', cashAcc, 5000, 24 * 25, 'Прочий приход', 'Учредитель', 'Директор', { description: 'Взнос в кассу на старт' });
+  cash('expense', bankAcc.id === cashAcc.id ? cashAcc : cashAcc, 3500, 24 * 20, 'Аренда', 'ИП Саидов', 'Директор', { description: 'Аренда бокса за месяц' });
+  cash('expense', cashAcc, 2400, 24 * 6, 'Закупка запчастей', 'Автозапчасти Душанбе', 'Нигина (демо)', { description: 'Колодки, стойки, втулки' });
+  cash('expense', cashAcc, 600, 24 * 3, 'Коммунальные услуги', 'Барки Точик', 'Нигина (демо)');
 
-  db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_ids', ?)").run(JSON.stringify(ids));
-  return Object.fromEntries(Object.entries(ids).map(([t, v]) => [t, v.length]));
+  const people = [
+    ['Рахимов', 'Фарход', 'Саидович', '1990-05-14', '+992 90 555 12 34', 'A 1234567'], ['Каримова', 'Нилуфар', '', '1995-11-02', '+992 93 555 11 11', 'A 7654321'],
+    ['Назаров', 'Шерзод', 'Алиевич', '1987-03-21', '+992 98 555 22 22', 'A 2233445'], ['Юсупова', 'Мадина', '', '1999-08-08', '+992 91 555 33 33', 'A 9988776'],
+    ['Хасанов', 'Далер', '', '1984-01-30', '+992 92 555 44 44', 'A 5566778'], ['Мирзоев', 'Рустам', 'Каримович', '1979-12-12', '+992 90 555 55 55', 'A 1122334'],
+    ['Шарипова', 'Зарина', '', '1993-06-17', '+992 93 555 66 66', 'A 4455667'], ['Олимов', 'Бехруз', '', '2000-02-25', '+992 98 555 77 77', 'A 7788990'],
+    ['Сафаров', 'Акмал', '', '1991-09-09', '+992 91 555 88 88', 'A 3344556'], ['Исмоилов', 'Фирдавс', '', '1988-04-04', '+992 92 555 99 99', 'A 6677889'],
+    ['Давлатов', 'Сухроб', '', '1996-10-10', '+992 90 555 10 10', 'A 8899001'], ['Ахмедова', 'Гулнора', '', '1985-07-07', '+992 93 555 20 20', 'A 9900112'],
+  ];
+  const carsData = [
+    ['Zeekr', '001', 2024, 'LB37622Z4PX012345', '0457 AB 01'], ['BYD', 'Song Plus', 2023, 'LGXC74C42P0123456', '0912 BC 01'], ['Li Auto', 'L7', 2023, 'LW433B124P1004321', '1180 AC 01'],
+    ['Tesla', 'Model Y', 2022, '7SAYGDEE5NF312345', '0193 AA 01'], ['BYD', 'Han', 2022, 'LGXCE4CB1N0012345', '5560 BB 01'], ['Changan', 'Deepal SL03', 2023, 'LS4ASE2E5PA123456', '6024 AA 01'],
+    ['Voyah', 'Free', 2023, 'LDP95H961PE123456', '3302 BA 01'], ['Li Auto', 'L9', 2024, 'LW433B126R1001234', '7781 AB 01'], ['Zeekr', '007', 2024, 'L6T79C2E8RN123456', '2210 AC 01'],
+    ['BYD', 'Seal', 2023, 'LGXCH4CD3P0123456', '4410 BC 01'], ['Tesla', 'Model 3', 2021, '5YJ3E1EA7MF912345', '8820 AA 01'], ['Leapmotor', 'C11', 2023, 'LFZ93AL51PD123456', '1515 AB 01'],
+  ];
+  const clients = people.map(([last_name, first_name, middle_name, birth_date, phone, passport], i) => {
+    const id = ins('clients', { last_name, first_name, middle_name, birth_date, phone, passport, passport_issued: 'ОВД г. Душанбе' });
+    const [brand, model, year, vin, plate] = carsData[i];
+    const free = !db.prepare('SELECT 1 FROM cars WHERE vin = ?').get(vin);
+    return { id, name: `${last_name} ${first_name}`, car: ins('cars', { client_id: id, brand, model, year, vin: free ? vin : '', plate, tech_passport: `TJ ${100000 + i * 731}` }) };
+  });
+
+  // [клиент, мастер, итоговый статус, часов назад создано, жалоба, диагноз, строки, предоплата, запчасти (строки), оплачено полностью?]
+  const W = (name, price) => ({ kind: 'work', name, price });
+  const P = (name, price, quantity = 1) => ({ kind: 'part', name, price, quantity });
+  const plan = [
+    [0, m1, 'issued', 24 * 18, 'Стук спереди справа', 'Люфт стойки стабилизатора', [W('Замена стойки стабилизатора', 250), P('Стойка стабилизатора', 420)], 300],
+    [1, m2, 'issued', 24 * 14, 'Не заряжается от Type 2', 'Неисправен бортовой зарядник', [W('Ремонт OBC', 1200), W('Диагностика высоковольтной системы', 300)], 750],
+    [2, m1, 'issued', 24 * 9, 'Скрип при торможении', 'Износ передних колодок', [W('Замена колодок', 200), P('Колодки передние', 650)], 400],
+    [3, m2, 'issued', 24 * 5, 'Плановое ТО', 'ТО-2', [W('ТО: проверка систем', 400), P('Салонный фильтр', 180), P('Тормозная жидкость', 120)], 0],
+    [4, m1, 'closed', 30, 'Ошибка батареи на панели', 'Разбаланс ячеек', [W('Балансировка батареи', 900), W('Обновление ПО BMS', 300)], 600],
+    [5, m2, 'final_pay', 6, 'Не работает кондиционер', 'Утечка фреона', [W('Поиск утечки и заправка', 450), P('Уплотнительное кольцо', 60, 2)], 300],
+    [6, m1, 'done', 4, 'Гул при движении', 'Износ подшипника ступицы', [W('Замена подшипника ступицы', 350), P('Подшипник ступицы', 520)], 400],
+    [7, m2, 'extra_pay', 26, 'Не открывается багажник', 'Привод багажника', [W('Ремонт привода багажника', 300)], 150, [P('Мотор привода багажника', 1100)]],
+    [8, m1, 'parts', 20, 'Течь охлаждающей жидкости', 'Течь патрубка контура батареи', [W('Замена патрубка', 250)], 125, [P('Патрубок охлаждения батареи', 380)]],
+    [9, m2, 'repair', 22, 'Не работает камера заднего вида', 'Обрыв шлейфа камеры', [W('Ремонт проводки камеры', 280)], 0],
+    [10, m1, 'prepay', 2, 'Вибрация руля', 'Дисбаланс, износ рулевого наконечника', [W('Балансировка колёс', 160), W('Замена наконечника', 200), P('Рулевой наконечник', 340)], 350],
+    [11, m2, 'review', 1.5, 'Долго заряжается', 'Неисправен модуль DC-DC', [W('Замена модуля DC-DC', 600), P('Модуль DC-DC', 4200)]],
+  ];
+  const extraClients = [
+    { brand: 'BYD', model: 'Atto 3', plate: '6161 AB 01', complaint: 'Горит ошибка ABS', status: 'check', master: m1, h: 3 },
+    { brand: 'Tesla', model: 'Model S', plate: '7070 BC 01', complaint: 'Не работает подогрев сидений', status: 'check', master: m2, h: 0.7 },
+    { brand: 'Zeekr', model: 'X', plate: '9090 AA 01', complaint: 'Не включается мультимедиа', status: 'new', master: null, h: 0.3 },
+    { brand: 'Changan', model: 'UNI-K iDD', plate: '3131 AC 01', complaint: 'Шум в подвеске', status: 'refused', master: m1, h: 24 * 2, reason: 'Дорого, сделает в другом месте' },
+  ];
+  const log = (repair, from, to, who, hoursAgo, note = '') => ins('repair_log', { repair_id: repair, from_status: from, to_status: to, user_id: who, user_name: names[who], note, at: stamp(hoursAgo) });
+  const lines = (repair, list, stage, hoursAgo) => list.forEach((i) => ins('repair_items', { repair_id: repair, kind: i.kind, name: i.name, quantity: i.quantity ?? 1, price: i.price, stage, created_at: stamp(hoursAgo) }));
+  const sum = (list) => list.reduce((t, i) => t + i.price * (i.quantity ?? 1), 0);
+
+  for (const [ci, master, status, hAgo, complaint, diagnosis, items, prepay = 0, parts = []] of plan) {
+    const cl = clients[ci];
+    const total = sum(items) + (['extra_pay'].includes(status) ? sum(parts) : 0);
+    const steps = ['new', 'check', 'review'];
+    const t = (k) => hAgo - k * Math.max(0.15, hAgo / 12);
+    const r = ins('repairs', { client_id: cl.id, car_id: cl.car, master_id: master, status, complaint, mileage: 10000 + ci * 3170, diagnosis: status === 'check' ? '' : diagnosis,
+      master_note: parts.length ? 'Нужна запчасть, без неё не закончить' : '', pay_target: 0, status_at: stamp(0), created_by: admin, created_at: stamp(hAgo) });
+    lines(r, items, 'check', t(2));
+    log(r, null, 'new', admin, t(0)); log(r, 'new', 'check', admin, t(1)); log(r, 'check', 'review', master, t(2));
+    if (status === 'review') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(2)), r); continue; }
+    if (status === 'prepay') { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(prepay, stamp(t(3)), r); continue; }
+    steps.push('prepay');
+    if (prepay) { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); cash('income', cashAcc, prepay, t(4), PAY_STATUSES.prepay, cl.name, names[kassa], { repair_id: r, description: `Заявка №${r}` }); log(r, 'prepay', 'repair', kassa, t(4), `Оплачено ${prepay}`); }
+    else log(r, 'review', 'repair', admin, t(3), 'Без предоплаты');
+    let paid = prepay;
+    if (parts.length) {
+      lines(r, parts, status === 'parts' ? 'parts_pending' : 'parts', t(5));
+      log(r, 'repair', 'parts', master, t(5), 'Нужна запчасть');
+      if (status === 'parts') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(5)), r); continue; }
+      log(r, 'parts', 'extra_pay', admin, t(6), `Доплата ${sum(parts)}`);
+      db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(paid + sum(parts), stamp(t(6)), r);
+      continue; // extra_pay: ждёт доплату
+    }
+    if (status === 'repair') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(4)), r); continue; }
+    log(r, 'repair', 'done', master, t(7));
+    if (status === 'done') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(7)), r); continue; }
+    log(r, 'done', 'final_pay', admin, t(8));
+    if (status === 'final_pay') { db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(total, stamp(t(8)), r); continue; }
+    cash('income', ci % 2 ? bankAcc : cashAcc, total - paid, t(9), PAY_STATUSES.final_pay, cl.name, names[kassa], { repair_id: r, description: `Заявка №${r}` });
+    paid = total;
+    log(r, 'final_pay', 'closed', kassa, t(9), `Оплачено ${total - prepay}`);
+    db.prepare('UPDATE repairs SET pay_target = ?, closed_at = ?, status_at = ? WHERE id = ?').run(total, day(t(9)), stamp(t(9)), r);
+    if (status === 'issued') { log(r, 'closed', 'issued', admin, t(10)); db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(10)), r); }
+  }
+  extraClients.forEach((x, k) => {
+    const cl = { id: ins('clients', { last_name: ['Тошев', 'Бобоева', 'Холов', 'Рустамов'][k], first_name: ['Илхом', 'Сабина', 'Парвиз', 'Азиз'][k], phone: `+992 98 555 3${k}${k}${k}` }) };
+    const car = ins('cars', { client_id: cl.id, brand: x.brand, model: x.model, plate: x.plate });
+    const r = ins('repairs', { client_id: cl.id, car_id: car, master_id: x.master, status: x.status, complaint: x.complaint, refusal_reason: x.reason ?? '', status_at: stamp(x.h), created_by: admin, created_at: stamp(x.h + 0.2),
+      closed_at: x.status === 'refused' ? day(x.h) : null });
+    log(r, null, 'new', admin, x.h + 0.2);
+    if (x.master) log(r, 'new', 'check', admin, x.h);
+    if (x.status === 'refused') { db.prepare("UPDATE repairs SET diagnosis = 'Износ сайлентблоков задних рычагов' WHERE id = ?").run(r); lines(r, [W('Замена сайлентблоков', 600), P('Сайлентблоки, комплект', 900)], 'check', x.h); log(r, 'review', 'refused', admin, x.h, x.reason); }
+  });
+
+  db.prepare("INSERT INTO app_meta (key, value) VALUES ('demo_ids', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(ids));
+  return { added: Object.values(ids).reduce((t, l) => t + l.length, 0) };
 }
 
-// Удаляет только записи, созданные демо; то, что добавили вы сами, остаётся.
 export function clearDemo(db) {
-  const row = meta(db);
-  if (!row) return 0;
-  const ids = JSON.parse(row.value);
-  let removed = 0;
+  const m = meta(db);
+  if (!m) return 0;
+  const ids = JSON.parse(m.value);
+  let n = 0;
   for (const t of TABLES) {
     for (const id of ids[t] ?? []) {
-      try { removed += Number(db.prepare(`DELETE FROM ${t} WHERE id = ?`).run(id).changes); } catch { /* запись уже связана с вашими данными */ }
+      try { n += Number(db.prepare(`DELETE FROM ${t} WHERE id = ?`).run(id).changes); } catch { /* на запись уже ссылаются ваши данные: оставляем */ }
     }
   }
   db.prepare("DELETE FROM app_meta WHERE key = 'demo_ids'").run();
-  return removed;
+  return n;
 }

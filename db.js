@@ -21,9 +21,27 @@ export const CASH_METHODS = {
   cash: 'Наличные', amonatbonk: 'Амонатбонк', dci: 'ДСИ', alif: 'Алиф', eskhata: 'Эсхата', other: 'Другое',
 };
 export const CASH_CATEGORIES = {
-  income: ['Оплата от заказчика', 'Предоплата', 'Возврат', 'Прочий приход'],
-  expense: ['Закупка сырья', 'Зарплата', 'Аванс', 'Аренда', 'Коммунальные услуги', 'Транспорт', 'Ремонт и обслуживание', 'Налоги и сборы', 'Покупка основных средств', 'Прочий расход'],
+  income: ['Предоплата за ремонт', 'Доплата за запчасти', 'Оплата за ремонт', 'Оплата от заказчика', 'Предоплата', 'Возврат', 'Прочий приход'],
+  expense: ['Закупка запчастей', 'Закупка сырья', 'Зарплата', 'Аванс', 'Аренда', 'Коммунальные услуги', 'Транспорт', 'Ремонт и обслуживание', 'Налоги и сборы', 'Покупка основных средств', 'Прочий расход'],
 };
+
+// ---------- Автосервис ----------
+// Путь заявки: Новый → Проверка (мастер) → Рассмотрение (админ звонит клиенту) → Предоплата (касса) → Ремонт (мастер)
+// → [Ждём запчасти (админ) → Доплата (касса) → Ремонт] → Сделано (админ) → Оплата остатка (касса) → Завершено → Выдано.
+// Из «Рассмотрения» и «Ждём запчасти» клиент может отказаться.
+export const REPAIR_STATUSES = {
+  new: 'Новый', check: 'Проверка', review: 'Рассмотрение', prepay: 'Предоплата', repair: 'Ремонт',
+  parts: 'Ждём запчасти', extra_pay: 'Доплата', done: 'Сделано', final_pay: 'Оплата остатка',
+  closed: 'Завершено', issued: 'Выдано', refused: 'Отказался',
+};
+// Кто сейчас должен действовать по заявке в этом статусе (ему и приходит уведомление).
+export const STATUS_OWNER = {
+  new: 'admin', check: 'master', review: 'admin', prepay: 'cashier', repair: 'master', parts: 'admin',
+  extra_pay: 'cashier', done: 'admin', final_pay: 'cashier', closed: 'admin', issued: null, refused: null,
+};
+// Статусы оплаты в кассе и категория прихода для каждого.
+export const PAY_STATUSES = { prepay: 'Предоплата за ремонт', extra_pay: 'Доплата за запчасти', final_pay: 'Оплата за ремонт' };
+export const ROLES = { director: 'Директор', admin: 'Администратор', master: 'Мастер', cashier: 'Кассир' };
 
 export const ASSET_CATEGORIES = ['Оборудование', 'Транспорт', 'Компьютеры и техника', 'Мебель и инвентарь', 'Здания и помещения', 'Прочее'];
 
@@ -60,7 +78,7 @@ export function unitCostAt(db, productId, day) {
     .all(productId).reduce((t, r) => t + (lineCost(r.amount, r.unit, r.mu, r.price) ?? 0), 0);
 }
 
-export function openDb(file = process.env.DB_FILE || 'data/merosi.db') {
+export function openDb(file = process.env.DB_FILE || 'data/ecocars.db') {
   if (file !== ':memory:') mkdirSync(file.replace(/[^/]*$/, '') || '.', { recursive: true });
   const db = new DatabaseSync(file);
   renameLegacySales(db);
@@ -259,7 +277,109 @@ export function openDb(file = process.env.DB_FILE || 'data/merosi.db') {
       cost REAL NOT NULL
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      login TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      full_name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      password_hash TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS clients (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      last_name TEXT NOT NULL,
+      first_name TEXT NOT NULL,
+      middle_name TEXT NOT NULL DEFAULT '',
+      birth_date TEXT,
+      phone TEXT NOT NULL DEFAULT '',
+      passport TEXT NOT NULL DEFAULT '',
+      passport_issued TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS cars (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
+      brand TEXT NOT NULL,
+      model TEXT NOT NULL DEFAULT '',
+      year INTEGER,
+      vin TEXT NOT NULL DEFAULT '',
+      plate TEXT NOT NULL DEFAULT '',
+      tech_passport TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS repairs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
+      car_id INTEGER NOT NULL REFERENCES cars(id) ON DELETE RESTRICT,
+      master_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'new',
+      complaint TEXT NOT NULL DEFAULT '',
+      mileage INTEGER,
+      diagnosis TEXT NOT NULL DEFAULT '',
+      master_note TEXT NOT NULL DEFAULT '',
+      refusal_reason TEXT NOT NULL DEFAULT '',
+      pay_target REAL NOT NULL DEFAULT 0,
+      status_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      closed_at TEXT,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS repair_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repair_id INTEGER NOT NULL REFERENCES repairs(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('work', 'part')),
+      name TEXT NOT NULL,
+      quantity REAL NOT NULL DEFAULT 1,
+      price REAL NOT NULL DEFAULT 0,
+      stage TEXT NOT NULL DEFAULT 'check',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS repair_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repair_id INTEGER NOT NULL REFERENCES repairs(id) ON DELETE CASCADE,
+      from_status TEXT,
+      to_status TEXT NOT NULL,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      user_name TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS sms_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repair_id INTEGER REFERENCES repairs(id) ON DELETE SET NULL,
+      client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
+      phone TEXT NOT NULL,
+      text TEXT NOT NULL,
+      status TEXT NOT NULL,
+      error TEXT NOT NULL DEFAULT '',
+      user_name TEXT NOT NULL DEFAULT '',
+      at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS contracts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repair_id INTEGER NOT NULL UNIQUE REFERENCES repairs(id) ON DELETE CASCADE,
+      number TEXT NOT NULL,
+      body TEXT NOT NULL,
+      signature TEXT NOT NULL,
+      signed_at TEXT NOT NULL,
+      signed_by_user TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS repairs_status ON repairs(status);
+    CREATE INDEX IF NOT EXISTS repairs_master ON repairs(master_id);
+  `);
   migrate(db);
+  if (!hasColumn(db, 'cash_entries', 'repair_id')) db.exec('ALTER TABLE cash_entries ADD COLUMN repair_id INTEGER REFERENCES repairs(id) ON DELETE SET NULL');
   return db;
 }
 
