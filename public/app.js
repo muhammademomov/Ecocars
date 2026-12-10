@@ -2204,6 +2204,7 @@ async function boot(user) {
   document.body.dataset.role = me.sections.length === 1 && has('master') ? 'master' : 'office';
   document.querySelectorAll('nav a[data-route]').forEach((a) => { a.hidden = !allowed(a.dataset.route); });
   document.querySelectorAll('nav .sect').forEach((s) => { s.hidden = ![...s.querySelectorAll('a[data-route]')].some((a) => !a.hidden); });
+  document.body.classList.remove('booting');
   $('#me').replaceChildren(h('div', { class: 'me-name' }, me.full_name, h('small', {}, me.role_label)),
     h('button', { class: 'link', onclick: () => svc.changePassword() }, 'Сменить пароль'),
     h('button', { class: 'link', onclick: async () => { await api('/auth/logout', 'POST', {}); location.hash = ''; location.reload(); } }, 'Выйти'));
