@@ -40,9 +40,9 @@ const readCookie = (req, name) => {
 export function currentUser(db, req) {
   const token = readCookie(req, COOKIE);
   if (!token) return null;
-  const row = db.prepare(`SELECT u.id, u.login, u.full_name, u.role, u.sections, u.active, s.expires_at, s.token FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`).get(token);
+  const row = db.prepare(`SELECT u.id, u.login, u.full_name, u.role, u.sections, u.employee_id, u.active, s.expires_at, s.token FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`).get(token);
   if (!row || row.expires_at < Date.now() || !row.active) return null;
-  return { id: row.id, login: row.login, full_name: row.full_name, role: row.role, sections: sectionsOf(row), token: row.token };
+  return { id: row.id, login: row.login, full_name: row.full_name, role: row.role, sections: sectionsOf(row), employee_id: row.employee_id, token: row.token };
 }
 
 // Главный админ видит всё; остальным открыто то, что он отметил (или набор по умолчанию для должности).

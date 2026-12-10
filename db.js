@@ -337,7 +337,7 @@ export function openDb(file = process.env.DB_FILE || 'data/ecocars.db') {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
       car_id INTEGER NOT NULL REFERENCES cars(id) ON DELETE RESTRICT,
-      master_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      master_id INTEGER REFERENCES employees(id) ON DELETE SET NULL,
       status TEXT NOT NULL DEFAULT 'new',
       complaint TEXT NOT NULL DEFAULT '',
       mileage INTEGER,
@@ -395,6 +395,7 @@ export function openDb(file = process.env.DB_FILE || 'data/ecocars.db') {
   `);
   migrate(db);
   if (!hasColumn(db, 'users', 'sections')) db.exec('ALTER TABLE users ADD COLUMN sections TEXT');
+  if (!hasColumn(db, 'users', 'employee_id')) db.exec('ALTER TABLE users ADD COLUMN employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL');
   if (!hasColumn(db, 'cash_entries', 'repair_id')) db.exec('ALTER TABLE cash_entries ADD COLUMN repair_id INTEGER REFERENCES repairs(id) ON DELETE SET NULL');
   return db;
 }
@@ -406,7 +407,40 @@ function migrate(db) {
   migrateOrderPayments(db);
   migrateAccounts(db);
   migrateAdjustments(db);
+  migrateRepairMasters(db);
   if (!hasColumn(db, 'employee_payments', 'cash_id')) db.exec('ALTER TABLE employee_payments ADD COLUMN cash_id INTEGER REFERENCES cash_entries(id) ON DELETE SET NULL');
+}
+
+// Мастер заявки — сотрудник из «Сотрудники и зарплата» (должность «Мастер»), а не логин в CRM.
+// В старых базах master_id ссылался на пользователей: такую ссылку снимаем, мастера назначают заново.
+function migrateRepairMasters(db) {
+  const fk = db.prepare('PRAGMA foreign_key_list(repairs)').all().find((f) => f.from === 'master_id');
+  if (!fk || fk.table === 'employees') return;
+  const cols = db.prepare('PRAGMA table_info(repairs)').all().map((c) => c.name).filter((c) => c !== 'master_id');
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec(`
+    CREATE TABLE repairs_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
+      car_id INTEGER NOT NULL REFERENCES cars(id) ON DELETE RESTRICT,
+      master_id INTEGER REFERENCES employees(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'new',
+      complaint TEXT NOT NULL DEFAULT '',
+      mileage INTEGER,
+      diagnosis TEXT NOT NULL DEFAULT '',
+      master_note TEXT NOT NULL DEFAULT '',
+      refusal_reason TEXT NOT NULL DEFAULT '',
+      pay_target REAL NOT NULL DEFAULT 0,
+      status_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      closed_at TEXT,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO repairs_new (${cols.join(', ')}) SELECT ${cols.join(', ')} FROM repairs;
+    DROP TABLE repairs;
+    ALTER TABLE repairs_new RENAME TO repairs;
+  `);
+  db.exec('PRAGMA foreign_keys = ON');
 }
 
 // Корректировки склада остаются в учёте и после удаления продукта (раньше удалялись вместе с ним) и хранят себестоимость на дату.

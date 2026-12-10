@@ -6,8 +6,12 @@ const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe'
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 async function team(call, as) {
-  for (const [login, full_name, role] of [['admin', 'Мадина', 'admin'], ['master', 'Бахтиёр', 'master'], ['kassa', 'Нигина', 'cashier'], ['master2', 'Умед', 'master']]) {
-    assert.equal((await call('/api/users', 'POST', { login, full_name, role, password: '1234' })).status, 201);
+  // мастера — сотрудники с должностью «Мастер»; их логины связаны с карточкой сотрудника
+  const emp = async (full_name) => (await call('/api/employees', 'POST', { full_name, position: 'Мастер', hire_date: '2026-01-10', salary: 3000 })).data.id;
+  const e1 = await emp('Бахтиёр');
+  const e2 = await emp('Умед');
+  for (const [login, full_name, role, employee_id] of [['admin', 'Мадина', 'admin'], ['master', 'Бахтиёр', 'master', e1], ['kassa', 'Нигина', 'cashier'], ['master2', 'Умед', 'master', e2]]) {
+    assert.equal((await call('/api/users', 'POST', { login, full_name, role, password: '1234', employee_id })).status, 201);
   }
   const meta = (await call('/api/service/meta')).data;
   return { admin: await as('admin', '1234'), master: await as('master', '1234'), kassa: await as('kassa', '1234'), master2: await as('master2', '1234'),

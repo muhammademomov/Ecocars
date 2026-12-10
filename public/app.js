@@ -69,8 +69,9 @@ function openForm(title, build, onSubmit, submitLabel = 'Сохранить', on
       dialog.close();
     } catch (ex) { err.textContent = ex.message; }
   });
+  dialog.classList.remove('repair-dlg');
   dialog.replaceChildren(h('h2', {}, title), form);
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
 }
 
 const field = (label, input) => h('div', { class: 'field' }, h('label', {}, label), input);
@@ -2194,7 +2195,7 @@ async function route() {
 }
 
 document.querySelectorAll('nav .group').forEach((g) => g.addEventListener('click', () => g.parentElement.classList.toggle('open')));
-dialog.addEventListener('close', () => { if (!dialog.open) dialog.classList.remove('wide', 'master-dlg'); });
+dialog.addEventListener('close', () => { if (!dialog.open) dialog.classList.remove('wide', 'master-dlg', 'repair-dlg'); });
 
 async function boot(user) {
   me = user;
@@ -2233,6 +2234,6 @@ async function drawDemo() {
     box.replaceChildren(h('div', { class: 'hint' }, st.empty ? 'Пока всё пусто. Можно посмотреть, как это выглядит с примерами.' : 'Можно добавить примеры (ваши записи не тронем).'),
       h('button', { class: 'primary', onclick: async () => { try { await api('/demo', 'POST'); toast('Демо-данные добавлены'); location.reload(); } catch (e) { toast(e.message); } } }, 'Заполнить демо-данными'));
   } else {
-    box.replaceChildren(h('div', { class: 'hint' }, `Демо-входы: ${st.logins}`), h('button', { onclick: () => confirmDialog('Удалить демо-данные и демо-сотрудников? Ваши собственные записи останутся.', async () => { await api('/demo', 'DELETE'); toast('Демо-данные удалены'); location.reload(); }) }, 'Удалить демо-данные'));
+    box.replaceChildren(h('div', { class: 'hint' }, 'Сейчас в CRM демо-данные: можно смело нажимать.'), h('button', { onclick: () => confirmDialog('Удалить демо-данные и демо-сотрудников? Ваши собственные записи останутся.', async () => { await api('/demo', 'DELETE'); toast('Демо-данные удалены'); location.reload(); }) }, 'Удалить демо-данные'));
   }
 }

@@ -69,7 +69,13 @@ export function serviceRoutes(c) {
     }
     if (role === 'director') sections = null; // главному админу открыто всё
     else if (sections && !JSON.parse(sections).length) throw new HttpError(400, 'Отметьте хотя бы один раздел');
-    return { login, full_name: str(body.full_name ?? existing?.full_name, 'Имя'), role, phone: text(body.phone ?? existing?.phone, 30), password, sections };
+    // логин мастера связан с сотрудником: так CRM знает, какие машины его
+    let employee_id = existing?.employee_id ?? null;
+    if (body.employee_id !== undefined) {
+      employee_id = body.employee_id ? Number(body.employee_id) : null;
+      if (employee_id && !db.prepare('SELECT 1 FROM employees WHERE id = ?').get(employee_id)) throw new HttpError(400, 'Сотрудник не найден');
+    }
+    return { login, full_name: str(body.full_name ?? existing?.full_name, 'Имя'), role, phone: text(body.phone ?? existing?.phone, 30), password, sections, employee_id };
   };
   const loginReply = (req, user) => new Reply(200, { user: publicUser(user) }, { 'Set-Cookie': sessionCookie(req, createSession(db, user.id)) });
 
@@ -114,11 +120,11 @@ export function serviceRoutes(c) {
     const due = PAY_STATUSES[r.status] ? Math.max(0, cents(r.pay_target - paid)) : 0;
     return { items: list, total, pending_total: pending, paid, due, balance: cents(total - paid) };
   };
-  // Мастера — сотрудники, которым открыт раздел «Работа мастера» (кроме главного админа).
-  const masters = () => db.prepare('SELECT id, full_name, role, sections FROM users WHERE active = 1 ORDER BY full_name').all()
-    .filter((u) => u.role !== 'director' && sectionsOf(u).includes('master')).map((u) => ({ id: u.id, full_name: u.full_name }));
+  // Мастера — сотрудники из «Сотрудники и зарплата», у которых в должности есть слово «мастер».
+  const masters = () => db.prepare('SELECT id, full_name, position FROM employees WHERE dismissed_at IS NULL ORDER BY full_name').all()
+    .filter((e) => /мастер/i.test(e.position)).map((e) => ({ id: e.id, full_name: e.full_name, position: e.position }));
   const isMaster = (id) => masters().some((m) => m.id === Number(id));
-  const masterName = (id) => (id ? db.prepare('SELECT full_name FROM users WHERE id = ?').get(id)?.full_name ?? '' : '');
+  const masterName = (id) => (id ? db.prepare('SELECT full_name FROM employees WHERE id = ?').get(id)?.full_name ?? '' : '');
   const fullView = (r) => {
     const cl = db.prepare('SELECT * FROM clients WHERE id = ?').get(r.client_id);
     const car = db.prepare('SELECT * FROM cars WHERE id = ?').get(r.car_id);
@@ -171,7 +177,7 @@ export function serviceRoutes(c) {
   // Что сотрудник видит в заявке: всё (ведёт заявки), только оплату (касса) или только машину (мастер).
   const level = (me) => (can(me, 'repairs') || can(me, 'clients') ? 'full' : can(me, 'topay') ? 'pay' : can(me, 'master') ? 'master' : null);
   const ownRepair = (r, me) => {
-    if (level(me) === 'master' && r.master_id !== me.id) throw new HttpError(403, 'Это не ваша машина');
+    if (level(me) === 'master' && r.master_id !== me.employee_id) throw new HttpError(403, 'Это не ваша машина');
   };
   const readItems = (list, { kinds = ['work', 'part'], required = true } = {}) => {
     if (!Array.isArray(list)) throw new HttpError(400, 'Список работ указан неверно');
@@ -309,7 +315,7 @@ export function serviceRoutes(c) {
     const by = {};
     if (can(me, 'repairs')) by.repairs = byStatus('admin');
     if (can(me, 'topay')) by.topay = byStatus('cashier');
-    if (can(me, 'master') && me.role !== 'director') by.master = db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status IN ('check', 'repair') ORDER BY status_at").all(me.id);
+    if (can(me, 'master') && me.role !== 'director') by.master = db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status IN ('check', 'repair') ORDER BY status_at").all(me.employee_id ?? -1);
     const seen = new Map();
     for (const rows of Object.values(by)) for (const r of rows) seen.set(r.id, r);
     return { count: seen.size, by: Object.fromEntries(Object.entries(by).map(([k, v]) => [k, v.length])), items: [...seen.values()].map((r) => {
@@ -350,12 +356,12 @@ export function serviceRoutes(c) {
     }),
 
     // --- пользователи ---
-    R('GET', /^\/api\/users$/, ACCESS, () => db.prepare('SELECT id, login, full_name, role, sections, phone, active, created_at FROM users ORDER BY active DESC, role, full_name').all()
+    R('GET', /^\/api\/users$/, ACCESS, () => db.prepare('SELECT id, login, full_name, role, sections, employee_id, phone, active, created_at FROM users ORDER BY active DESC, role, full_name').all()
       .map((u) => ({ ...u, sections: sectionsOf(u), role_label: ROLES[u.role] }))),
     R('POST', /^\/api\/users$/, ACCESS, (_, body) => {
       const f = userFields(body);
       if (db.prepare('SELECT 1 FROM users WHERE login = ?').get(f.login)) throw new HttpError(409, 'Такой логин уже занят');
-      const id = Number(db.prepare('INSERT INTO users (login, full_name, role, phone, password_hash, sections) VALUES (?, ?, ?, ?, ?, ?)').run(f.login, f.full_name, f.role, f.phone, hashPassword(f.password), f.sections).lastInsertRowid);
+      const id = Number(db.prepare('INSERT INTO users (login, full_name, role, phone, password_hash, sections, employee_id) VALUES (?, ?, ?, ?, ?, ?, ?)').run(f.login, f.full_name, f.role, f.phone, hashPassword(f.password), f.sections, f.employee_id).lastInsertRowid);
       return new Reply(201, { id });
     }),
     R('PUT', /^\/api\/users\/(\d+)$/, ACCESS, ([id], body, __, me) => {
@@ -367,7 +373,7 @@ export function serviceRoutes(c) {
       if (f.role === 'director' && u.role !== 'director' && me.role !== 'director') throw new HttpError(403, 'Главного админа назначает только главный админ');
       if (u.role === 'director' && me.role !== 'director') throw new HttpError(403, 'Главного админа меняет только главный админ');
       if (db.prepare('SELECT 1 FROM users WHERE login = ? AND id <> ?').get(f.login, u.id)) throw new HttpError(409, 'Такой логин уже занят');
-      db.prepare('UPDATE users SET login = ?, full_name = ?, role = ?, phone = ?, active = ?, sections = ? WHERE id = ?').run(f.login, f.full_name, f.role, f.phone, active, f.sections, u.id);
+      db.prepare('UPDATE users SET login = ?, full_name = ?, role = ?, phone = ?, active = ?, sections = ?, employee_id = ? WHERE id = ?').run(f.login, f.full_name, f.role, f.phone, active, f.sections, f.employee_id, u.id);
       if (f.password) db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(f.password), u.id);
       if (!active || f.password) db.prepare('DELETE FROM sessions WHERE user_id = ? AND user_id <> ?').run(u.id, me.id);
       return { ok: true };
@@ -451,11 +457,11 @@ export function serviceRoutes(c) {
     R('GET', /^\/api\/repairs$/, ALL, (_, __, q, me) => {
       const payList = () => db.prepare("SELECT * FROM repairs WHERE status IN ('prepay', 'extra_pay', 'final_pay') ORDER BY status_at").all().map(cashierView);
       if (q.get('pay') && (can(me, 'topay') || can(me, 'repairs'))) return payList();
-      if (q.get('mine') && can(me, 'master')) return db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.id).map(masterView);
+      if (q.get('mine') && can(me, 'master')) return db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.employee_id ?? -1).map(masterView);
       const seesAll = ['repairs', 'clients', 'dashboard', 'staff'].some((k) => can(me, k));
       if (!seesAll) {
         if (can(me, 'topay')) return payList();
-        if (can(me, 'master')) return db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.id).map(masterView);
+        if (can(me, 'master')) return db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.employee_id ?? -1).map(masterView);
         throw new HttpError(403, 'Нет доступа к заявкам');
       }
       const status = q.get('status');
@@ -524,7 +530,7 @@ export function serviceRoutes(c) {
       const a = actions[body.action];
       if (!a) throw new HttpError(400, 'Неизвестное действие');
       if (!a.roles.some((k) => can(me, k))) throw new HttpError(403, 'Это действие вам недоступно');
-      if (!can(me, 'repairs') && r.master_id !== me.id) throw new HttpError(403, 'Это не ваша машина');
+      if (!can(me, 'repairs') && (!me.employee_id || r.master_id !== me.employee_id)) throw new HttpError(403, 'Это не ваша машина');
       need(r, a.from, 'Действие недоступно');
       return viewFor(a.run(r, body, me), me);
     })),

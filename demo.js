@@ -1,13 +1,12 @@
-import { hashPassword } from './auth.js';
 import { PAY_STATUSES } from './db.js';
 
 // Демо-данные EcoCars: сотрудники, клиенты, машины и заявки во всех статусах, оплаты в кассе и расходы.
 // Добавляются к существующим записям; id запоминаются, чтобы «Удалить демо-данные» убрало именно их.
-const TABLES = ['sms_log', 'contracts', 'repair_log', 'repair_items', 'cash_entries', 'repairs', 'cars', 'clients', 'users'];
+const TABLES = ['sms_log', 'contracts', 'repair_log', 'repair_items', 'cash_entries', 'repairs', 'cars', 'clients', 'employees'];
 
 const meta = (db) => db.prepare("SELECT value FROM app_meta WHERE key = 'demo_ids'").get();
 const hasData = (db) => ['clients', 'repairs', 'cash_entries'].some((t) => db.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get());
-export const demoState = (db) => ({ empty: !hasData(db), loaded: !!meta(db), logins: meta(db) ? 'admin / kassa / master1 / master2, пароль 1111' : '' });
+export const demoState = (db) => ({ empty: !hasData(db), loaded: !!meta(db), logins: '' });
 
 const stamp = (hoursAgo) => new Date(Date.now() - hoursAgo * 3600000).toISOString().slice(0, 19).replace('T', ' ');
 const day = (hoursAgo) => new Intl.DateTimeFormat('en-CA', { timeZone: process.env.BUSINESS_TZ || 'Asia/Dushanbe' }).format(new Date(Date.now() - hoursAgo * 3600000));
@@ -20,15 +19,14 @@ export function loadDemo(db) {
     ids[table].push(id);
     return id;
   };
-  const user = (login, full_name, role) => {
-    const ex = db.prepare('SELECT id FROM users WHERE login = ?').get(login);
-    return ex ? ex.id : ins('users', { login, full_name, role, password_hash: hashPassword('1111') });
-  };
-  const admin = user('admin', 'Мадина (демо)', 'admin');
-  const kassa = user('kassa', 'Нигина (демо)', 'cashier');
-  const m1 = user('master1', 'Бахтиёр (демо)', 'master');
-  const m2 = user('master2', 'Умед (демо)', 'master');
-  const names = { [admin]: 'Мадина (демо)', [kassa]: 'Нигина (демо)', [m1]: 'Бахтиёр (демо)', [m2]: 'Умед (демо)' };
+  // Вход в CRM один — главный админ; мастера — сотрудники с должностью «Мастер».
+  const boss = db.prepare("SELECT id, full_name FROM users WHERE role = 'director' ORDER BY id LIMIT 1").get() ?? { id: null, full_name: 'Администратор' };
+  const admin = boss.id;
+  const emp = (full_name, position, salary) => ins('employees', { full_name, position, phone: '', hire_date: day(24 * 200), salary });
+  const m1 = emp('Бахтиёр Каримов (демо)', 'Мастер-электрик', 4500);
+  const m2 = emp('Умед Назаров (демо)', 'Мастер', 4000);
+  const names = { [admin]: boss.full_name };
+
   const cashAcc = db.prepare("SELECT * FROM accounts WHERE kind = 'cash' AND currency = 'TJS' ORDER BY id LIMIT 1").get();
   const bankAcc = db.prepare("SELECT * FROM accounts WHERE kind = 'bank' AND currency = 'TJS' ORDER BY id LIMIT 1").get() ?? cashAcc;
   const nextNo = (kind) => {
@@ -43,8 +41,8 @@ export function loadDemo(db) {
   // Начальный остаток кассы и расходы месяца
   cash('income', cashAcc, 5000, 24 * 25, 'Прочий приход', 'Учредитель', 'Директор', { description: 'Взнос в кассу на старт' });
   cash('expense', bankAcc.id === cashAcc.id ? cashAcc : cashAcc, 3500, 24 * 20, 'Аренда', 'ИП Саидов', 'Директор', { description: 'Аренда бокса за месяц' });
-  cash('expense', cashAcc, 2400, 24 * 6, 'Закупка запчастей', 'Автозапчасти Душанбе', 'Нигина (демо)', { description: 'Колодки, стойки, втулки' });
-  cash('expense', cashAcc, 600, 24 * 3, 'Коммунальные услуги', 'Барки Точик', 'Нигина (демо)');
+  cash('expense', cashAcc, 2400, 24 * 6, 'Закупка запчастей', 'Автозапчасти Душанбе', boss.full_name, { description: 'Колодки, стойки, втулки' });
+  cash('expense', cashAcc, 600, 24 * 3, 'Коммунальные услуги', 'Барки Точик', boss.full_name);
 
   const people = [
     ['Рахимов', 'Фарход', 'Саидович', '1990-05-14', '+992 90 555 12 34', 'A 1234567'], ['Каримова', 'Нилуфар', '', '1995-11-02', '+992 93 555 11 11', 'A 7654321'],
@@ -90,7 +88,10 @@ export function loadDemo(db) {
     { brand: 'Zeekr', model: 'X', plate: '9090 AA 01', complaint: 'Не включается мультимедиа', status: 'new', master: null, h: 0.3 },
     { brand: 'Changan', model: 'UNI-K iDD', plate: '3131 AC 01', complaint: 'Шум в подвеске', status: 'refused', master: m1, h: 24 * 2, reason: 'Дорого, сделает в другом месте' },
   ];
-  const log = (repair, from, to, who, hoursAgo, note = '') => ins('repair_log', { repair_id: repair, from_status: from, to_status: to, user_id: who, user_name: names[who], note, at: stamp(hoursAgo) });
+  // by: id входа (админ) или 'm' + id мастера-сотрудника
+  const empName = { [`m${m1}`]: 'Бахтиёр Каримов (демо)', [`m${m2}`]: 'Умед Назаров (демо)' };
+  const log = (repair, from, to, by, hoursAgo, note = '') => ins('repair_log', { repair_id: repair, from_status: from, to_status: to,
+    user_id: empName[by] ? null : by, user_name: empName[by] ?? names[by] ?? boss.full_name, note, at: stamp(hoursAgo) });
   const lines = (repair, list, stage, hoursAgo) => list.forEach((i) => ins('repair_items', { repair_id: repair, kind: i.kind, name: i.name, quantity: i.quantity ?? 1, price: i.price, stage, created_at: stamp(hoursAgo) }));
   const sum = (list) => list.reduce((t, i) => t + i.price * (i.quantity ?? 1), 0);
 
@@ -102,29 +103,29 @@ export function loadDemo(db) {
     const r = ins('repairs', { client_id: cl.id, car_id: cl.car, master_id: master, status, complaint, mileage: 10000 + ci * 3170, diagnosis: status === 'check' ? '' : diagnosis,
       master_note: parts.length ? 'Нужна запчасть, без неё не закончить' : '', pay_target: 0, status_at: stamp(0), created_by: admin, created_at: stamp(hAgo) });
     lines(r, items, 'check', t(2));
-    log(r, null, 'new', admin, t(0)); log(r, 'new', 'check', admin, t(1)); log(r, 'check', 'review', master, t(2));
+    log(r, null, 'new', admin, t(0)); log(r, 'new', 'check', admin, t(1)); log(r, 'check', 'review', 'm' + master, t(2));
     if (status === 'review') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(2)), r); continue; }
     if (status === 'prepay') { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(prepay, stamp(t(3)), r); continue; }
     steps.push('prepay');
-    if (prepay) { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); cash('income', cashAcc, prepay, t(4), PAY_STATUSES.prepay, cl.name, names[kassa], { repair_id: r, description: `Заявка №${r}` }); log(r, 'prepay', 'repair', kassa, t(4), `Оплачено ${prepay}`); }
+    if (prepay) { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); cash('income', cashAcc, prepay, t(4), PAY_STATUSES.prepay, cl.name, boss.full_name, { repair_id: r, description: `Заявка №${r}` }); log(r, 'prepay', 'repair', admin, t(4), `Оплачено ${prepay}`); }
     else log(r, 'review', 'repair', admin, t(3), 'Без предоплаты');
     let paid = prepay;
     if (parts.length) {
       lines(r, parts, status === 'parts' ? 'parts_pending' : 'parts', t(5));
-      log(r, 'repair', 'parts', master, t(5), 'Нужна запчасть');
+      log(r, 'repair', 'parts', 'm' + master, t(5), 'Нужна запчасть');
       if (status === 'parts') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(5)), r); continue; }
       log(r, 'parts', 'extra_pay', admin, t(6), `Доплата ${sum(parts)}`);
       db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(paid + sum(parts), stamp(t(6)), r);
       continue; // extra_pay: ждёт доплату
     }
     if (status === 'repair') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(4)), r); continue; }
-    log(r, 'repair', 'done', master, t(7));
+    log(r, 'repair', 'done', 'm' + master, t(7));
     if (status === 'done') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(7)), r); continue; }
     log(r, 'done', 'final_pay', admin, t(8));
     if (status === 'final_pay') { db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(total, stamp(t(8)), r); continue; }
-    cash('income', ci % 2 ? bankAcc : cashAcc, total - paid, t(9), PAY_STATUSES.final_pay, cl.name, names[kassa], { repair_id: r, description: `Заявка №${r}` });
+    cash('income', ci % 2 ? bankAcc : cashAcc, total - paid, t(9), PAY_STATUSES.final_pay, cl.name, boss.full_name, { repair_id: r, description: `Заявка №${r}` });
     paid = total;
-    log(r, 'final_pay', 'closed', kassa, t(9), `Оплачено ${total - prepay}`);
+    log(r, 'final_pay', 'closed', admin, t(9), `Оплачено ${total - prepay}`);
     db.prepare('UPDATE repairs SET pay_target = ?, closed_at = ?, status_at = ? WHERE id = ?').run(total, day(t(9)), stamp(t(9)), r);
     if (status === 'issued') { log(r, 'closed', 'issued', admin, t(10)); db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(10)), r); }
   }

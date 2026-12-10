@@ -151,7 +151,7 @@ export function initService(ui) {
     const clear = () => { ctx.clearRect(0, 0, canvas.width, canvas.height); empty = true; };
     return { el: h('div', {}, canvas, h('button', { type: 'button', class: 'link', onclick: clear }, 'Стереть и расписаться заново')), isEmpty: () => empty, data: () => canvas.toDataURL('image/png') };
   }
-  async function contractDialog(r, after) {
+  async function contractDialog(r, after, back) {
     const c = await api(`/repairs/${r.id}/contract`);
     const doPrint = (signed) => printPage(`Договор ${signed.number}`, `<div class="head"><div><b>${esc(c.company_name)}</b><div>${nl(c.company_details)}</div></div><div>Подписан ${esc(when(signed.signed_at))}</div></div>
       <pre>${esc(signed.body)}</pre><div class="sig"><div>Подпись заказчика:<br><img src="${signed.signature}" alt="подпись"></div><div>Исполнитель: ________ ${esc(signed.signed_by_user)}</div></div>`);
@@ -163,17 +163,18 @@ export function initService(ui) {
         h('div', { class: 'hint' }, 'Дайте клиенту прочитать договор. Затем он расписывается пальцем или мышкой в рамке ниже.'),
         h('pre', { class: 'contract' }, c.draft),
         h('label', {}, 'Подпись клиента'), pad.el, err,
-        h('div', { class: 'dialog-actions' }, h('button', { onclick: () => dialog.close() }, 'Закрыть'),
+        h('div', { class: 'dialog-actions' }, h('button', { onclick: () => (back ? back() : dialog.close()) }, back ? 'Назад' : 'Закрыть'),
           h('button', { class: 'primary', onclick: async () => {
             if (pad.isEmpty()) { err.textContent = 'Клиент ещё не расписался'; return; }
             try {
               const signed = await api(`/repairs/${r.id}/contract`, 'POST', { signature: pad.data() });
-              toast('Договор подписан'); dialog.close(); after?.(); doPrint(signed);
+              toast('Договор подписан');
+              if (back) back(); else { dialog.close(); after?.(); doPrint(signed); }
             } catch (e) { err.textContent = e.message; }
           } }, 'Клиент подписал')));
       if (!dialog.open) dialog.showModal();
     };
-    if (!c.signed) return showSign();
+    if (!c.signed || back) return showSign();
     dialog.classList.add('wide');
     dialog.replaceChildren(h('h2', {}, `Договор №${c.signed.number}`),
       h('div', { class: 'hint' }, `Подписан ${when(c.signed.signed_at)}, оформил ${c.signed.signed_by_user}`),
@@ -259,7 +260,7 @@ export function initService(ui) {
       form.append(field('Найти клиента, который уже был', search), found, clientBox, carBox,
         h('h3', { class: 'sec' }, 'Заявка'), field('Жалоба клиента', complaint),
         h('div', { class: 'row two' }, field('Пробег', mileage), field('Мастер на осмотр', master)),
-        meta.masters.length ? '' : h('div', { class: 'hint' }, 'Мастеров пока нет: директор добавляет их в разделе «Доступ в CRM».'));
+        meta.masters.length ? '' : h('div', { class: 'hint' }, 'Мастеров пока нет: добавьте сотрудника с должностью «Мастер» в разделе «Сотрудники и зарплата».'));
       drawClient();
       return () => {
         const body = { complaint: complaint.value, mileage: mileage.value, master_id: master.value ? Number(master.value) : null };
@@ -332,32 +333,146 @@ export function initService(ui) {
     }, (d) => api(`/repairs/${id}`, 'PUT', d), 'Сохранить');
 
     const open = !['closed', 'issued', 'refused'].includes(r.status);
+    const back = () => openRepair(id, after);
     const info = (pairs) => h('dl', { class: 'kv' }, pairs.filter(([, v]) => v !== '' && v != null).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
-    dialog.classList.add('wide');
+    const edit = (onclick, text = 'Изменить') => h('button', { type: 'button', class: 'link edit', onclick }, text);
+    const docsCount = 2 + (['closed', 'issued'].includes(r.status) ? 1 : 0);
+    dialog.classList.add('wide', 'repair-dlg');
     dialog.replaceChildren(
-      h('div', { class: 'r-head' }, h('h2', {}, `Заявка №${r.id}`), badge(r.status), h('span', { class: 'muted' }, `в статусе ${ago(r.status_at)}`),
-        h('span', { class: 'spacer' }), h('button', { class: 'link', onclick: () => dialog.close(), 'aria-label': 'Закрыть' }, '✕')),
-      h('div', { class: `next ${r.owner === 'admin' ? 'mine' : ''}` }, NEXT[r.status], r.refusal_reason ? h('div', {}, h('b', {}, 'Причина: '), r.refusal_reason) : null,
+      h('div', { class: 'r-head' },
+        h('div', { class: 'r-title' }, h('h2', {}, `Заявка №${r.id}`), badge(r.status), h('span', { class: 'muted' }, `в статусе ${ago(r.status_at)}`)),
+        h('div', { class: 'r-head-btns' },
+          h('button', { type: 'button', class: 'docs-btn', onclick: () => docsDialog(r, back) }, docIcon(), ` Документы `, h('b', { class: 'docs-n' }, docsCount)),
+          h('button', { type: 'button', onclick: () => smsDialog(r, { new: 'accepted', check: 'accepted', review: 'price', parts: 'parts', done: 'ready', final_pay: 'ready' }[r.status]) }, 'SMS'),
+          h('button', { type: 'button', class: 'link close-x', onclick: () => dialog.close(), 'aria-label': 'Закрыть' }, '✕'))),
+      h('div', { class: `next ${['admin', 'cashier'].includes(r.owner) ? 'mine' : ''}` }, NEXT[r.status], r.refusal_reason ? h('div', {}, h('b', {}, 'Причина: '), r.refusal_reason) : null,
         actions.length ? h('div', { class: 'next-actions' }, actions) : null),
       h('div', { class: 'r-grid' },
-        h('div', { class: 'panel' }, h('h3', {}, 'Клиент'), info([['ФИО', r.client.full_name], ['Телефон', r.client.phone], ['Дата рождения', r.client.birth_date ? fmtDate(r.client.birth_date) : ''],
-          ['Паспорт', [r.client.passport, r.client.passport_issued].filter(Boolean).join(', ')]])),
-        h('div', { class: 'panel' }, h('h3', {}, 'Машина'), info([['Авто', r.car.title], ['VIN', r.car.vin], ['Госномер', r.car.plate], ['Техпаспорт', r.car.tech_passport], ['Пробег', r.mileage != null ? `${fmt(r.mileage)} км` : '']])),
-        h('div', { class: 'panel' }, h('h3', {}, 'Деньги'), info([['Сумма ремонта', money(r.total)], ['Ждёт согласия', r.pending_total ? money(r.pending_total) : ''], ['Оплачено', money(r.paid)],
-          ['Осталось', money(Math.max(0, r.balance))], ['К оплате сейчас', r.due ? money(r.due) : '']]))),
-      h('div', { class: 'r-text' }, h('div', {}, h('h3', {}, 'Жалоба клиента'), h('p', {}, r.complaint)),
-        h('div', {}, h('h3', {}, `Осмотр мастера${r.master_name ? ` (${r.master_name})` : ''}`), h('p', {}, r.diagnosis || '—'), r.master_note ? h('p', { class: 'muted' }, `Комментарий: ${r.master_note}`) : null)),
-      h('div', { class: 'sec-head' }, h('h3', {}, 'Накладная'), open && r.status !== 'final_pay' ? h('button', { class: 'link', onclick: editItems }, 'Изменить') : null),
-      itemsTable(r.items),
-      h('div', { class: 'r-tools' },
-        h('button', { onclick: () => contractDialog(r, reload) }, r.contract ? `Договор подписан ✓` : 'Договор: подписать'),
-        h('button', { onclick: () => smsDialog(r, { new: 'accepted', check: 'accepted', review: 'price', parts: 'parts', done: 'ready', final_pay: 'ready' }[r.status]) }, 'SMS клиенту'),
-        ['closed', 'issued'].includes(r.status) ? h('button', { onclick: async () => printAct(r, await companyOf()) }, 'Акт выполненных работ') : null,
-        open ? h('button', { onclick: editInfo }, 'Изменить заявку') : null),
-      r.payments.length ? h('details', { open: true }, h('summary', {}, `Оплаты (${r.payments.length})`), h('ul', { class: 'log' }, r.payments.map((p) => h('li', {}, `${fmtDate(p.entry_date)} · ${p.number} · ${p.category} · `, h('b', {}, money(p.amount_tjs)), ` · кассир ${p.responsible}`)))) : null,
-      r.sms.length ? h('details', {}, h('summary', {}, `SMS (${r.sms.length})`), h('ul', { class: 'log' }, r.sms.map((s) => h('li', {}, `${when(s.at)} · ${s.status === 'sent' ? 'отправлено' : 'не отправлено'} · ${s.text}`)))) : null,
+        h('section', { class: 'panel' },
+          h('div', { class: 'p-head' }, h('h3', {}, 'Клиент'), edit(() => clientForm(r.client, back, back))),
+          h('div', { class: 'p-big' }, r.client.full_name),
+          info([['Телефон', r.client.phone], ['Дата рождения', r.client.birth_date ? fmtDate(r.client.birth_date) : ''],
+            ['Паспорт', [r.client.passport, r.client.passport_issued].filter(Boolean).join(', ')], ['Адрес', r.client.address]])),
+        h('section', { class: 'panel' },
+          h('div', { class: 'p-head' }, h('h3', {}, 'Машина'), edit(() => carForm(r.client.id, r.car, back, back))),
+          h('div', { class: 'p-big' }, r.car.title, ' ', plate(r.car)),
+          info([['VIN', r.car.vin], ['Техпаспорт', r.car.tech_passport], ['Цвет', r.car.color], ['Пробег', r.mileage != null ? `${fmt(r.mileage)} км` : ''], ['Мастер', r.master_name]])),
+        h('section', { class: 'panel money-panel' },
+          h('div', { class: 'p-head' }, h('h3', {}, 'Деньги')),
+          h('div', { class: 'p-big' }, money(r.total)),
+          info([['Ждёт согласия', r.pending_total ? money(r.pending_total) : ''], ['Оплачено', money(r.paid)],
+            ['Осталось', money(Math.max(0, r.balance))], ['К оплате сейчас', r.due ? money(r.due) : '']]))),
+      h('div', { class: 'r-text' },
+        h('section', { class: 'panel' }, h('div', { class: 'p-head' }, h('h3', {}, 'Жалоба клиента'), open ? edit(editInfo) : null), h('p', {}, r.complaint)),
+        h('section', { class: 'panel' }, h('div', { class: 'p-head' }, h('h3', {}, `Осмотр мастера${r.master_name ? `: ${r.master_name}` : ''}`)),
+          h('p', {}, r.diagnosis || h('span', { class: 'muted' }, 'Осмотра ещё нет')), r.master_note ? h('p', { class: 'muted' }, `Комментарий: ${r.master_note}`) : null)),
+      h('section', { class: 'invoice' },
+        h('div', { class: 'invoice-head' }, h('span', {}, docIcon(), ' Накладная'), h('span', { class: 'spacer' }), h('b', {}, money(r.total + (r.pending_total || 0))),
+          open && r.status !== 'final_pay' ? h('button', { type: 'button', class: 'invoice-edit', onclick: editItems }, 'Изменить') : null),
+        itemsTable(r.items)),
+      r.payments.length ? h('details', { open: true }, h('summary', {}, `Оплаты (${r.payments.length})`), h('ul', { class: 'log' }, r.payments.map((p) => h('li', {}, `${fmtDate(p.entry_date)} · ${p.number} · ${p.category} · `, h('b', {}, money(p.amount_tjs)), ` · принял ${p.responsible}`)))) : null,
+      r.sms.length ? h('details', {}, h('summary', {}, `SMS (${r.sms.length})`), h('ul', { class: 'log' }, r.sms.map((x) => h('li', {}, `${when(x.at)} · ${x.status === 'sent' ? 'отправлено' : 'не отправлено'} · ${x.text}`)))) : null,
       h('details', {}, h('summary', {}, 'История заявки'), h('ul', { class: 'log' }, r.log.map((l) => h('li', {}, `${when(l.at)} · ${l.user_name} · `,
         l.from_status === l.to_status ? '' : h('b', {}, label(l.to_status)), l.note ? ` · ${l.note}` : '')))));
+    if (!dialog.open) dialog.showModal();
+  }
+
+  /* ---------- Документы заявки: договор, накладная, акт ---------- */
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  function docIcon() {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('class', 'ico'); svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', 'M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm7 1.5V8h4.5M8 12h8M8 16h8M8 8h3');
+    path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.7'); path.setAttribute('stroke-linejoin', 'round');
+    svg.append(path);
+    return svg;
+  }
+  const DOC_CSS = `.doc{font:14px/1.5 system-ui,sans-serif;color:#111;background:#fff;padding:28px 32px}
+    .doc pre{white-space:pre-wrap;font:inherit;margin:0}.doc .head{display:flex;justify-content:space-between;gap:20px;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:16px}
+    .doc .head b{font-size:20px}.doc .sig{margin-top:24px;display:flex;gap:40px;align-items:flex-end;flex-wrap:wrap}.doc .sig img{height:90px;border-bottom:1px solid #111}
+    .doc table{width:100%;border-collapse:collapse;margin:10px 0}.doc td,.doc th{border:1px solid #999!important;padding:5px 8px;text-align:left;background:#fff}.doc th{text-transform:none;letter-spacing:normal;color:#111;font-size:13px;font-weight:600;background:#f1f3f6}.doc td.n{text-align:right;white-space:nowrap}
+    .doc .tot{font-size:18px;font-weight:700;margin-top:8px}`;
+  const docHead = (company, right) => `<div class="head"><div><b>${esc(company.company_name)}</b><div>${nl(company.company_details)}</div></div><div>${right}</div></div>`;
+  const itemRows = (list) => list.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name)}</td><td>${i.kind === 'part' ? 'Запчасть' : 'Работа'}</td><td class="n">${fmt(i.quantity)}</td><td class="n">${esc(money(i.price))}</td><td class="n">${esc(money(i.sum))}</td></tr>`).join('');
+  const carLine = (r) => `${esc(r.car.title)}, VIN ${esc(r.car.vin || '—')}, госномер ${esc(r.car.plate || '—')}, пробег ${esc(r.mileage ?? '—')} км`;
+  function invoiceHtml(r, company) {
+    const done = r.items.filter((i) => i.stage !== 'parts_pending');
+    const wait = r.items.filter((i) => i.stage === 'parts_pending');
+    return docHead(company, `Накладная<br>по заявке <b>№${r.id}</b><br>${esc(fmtDate(today()))}`)
+      + `<p>Заказчик: <b>${esc(r.client.full_name)}</b>, тел. ${esc(r.client.phone)}<br>Автомобиль: ${carLine(r)}</p>`
+      + `<table><tr><th>№</th><th>Наименование</th><th>Тип</th><th>Кол-во</th><th>Цена</th><th>Сумма</th></tr>${itemRows(done) || '<tr><td colspan="6">Строк пока нет</td></tr>'}</table>`
+      + (wait.length ? `<p><b>Ждёт согласия клиента:</b></p><table>${itemRows(wait)}</table>` : '')
+      + `<div class="tot">Итого: ${esc(money(r.total))}</div><p>Оплачено: ${esc(money(r.paid))}. Осталось: ${esc(money(Math.max(0, r.balance)))}</p>`
+      + `<div class="sig"><div>Исполнитель: ________</div><div>Заказчик: ________ ${esc(r.client.full_name)}</div></div>`;
+  }
+  function actHtml(r, company) {
+    return docHead(company, `Акт выполненных работ<br>по заявке <b>№${r.id}</b><br>${esc(fmtDate(today()))}`)
+      + `<p>Заказчик: <b>${esc(r.client.full_name)}</b>, тел. ${esc(r.client.phone)}<br>Автомобиль: ${carLine(r)}</p>`
+      + `<table><tr><th>№</th><th>Наименование</th><th>Тип</th><th>Кол-во</th><th>Цена</th><th>Сумма</th></tr>${itemRows(r.items.filter((i) => i.stage !== 'parts_pending'))}</table>`
+      + `<div class="tot">Итого: ${esc(money(r.total))}. Оплачено: ${esc(money(r.paid))}</div>`
+      + '<p>Работы выполнены полностью, автомобиль получен. Претензий к объёму, качеству и срокам работ не имею.</p>'
+      + `<div class="sig"><div>Исполнитель: ________</div><div>Заказчик: ________ ${esc(r.client.full_name)}</div></div>`;
+  }
+  const contractHtml = (c, signed) => docHead(c, signed ? `Договор №${esc(signed.number)}<br>подписан ${esc(when(signed.signed_at))}` : 'Договор<br><b>ещё не подписан</b>')
+    + `<pre>${esc(signed ? signed.body : c.draft)}</pre>`
+    + (signed ? `<div class="sig"><div>Подпись заказчика:<br><img src="${signed.signature}" alt="подпись"></div><div>Исполнитель: ________ ${esc(signed.signed_by_user)}</div></div>` : '');
+
+  // PDF собирается в браузере: библиотека грузится только при первом скачивании.
+  let pdfLib = null;
+  const loadPdfLib = () => pdfLib ??= new Promise((ok, fail) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js';
+    sc.onload = () => ok(window.html2pdf); sc.onerror = () => { pdfLib = null; fail(new Error('Не удалось загрузить PDF. Проверьте интернет или нажмите «Печать» → «Сохранить как PDF».')); };
+    document.head.append(sc);
+  });
+  async function downloadPdf(html, filename) {
+    toast('Готовлю PDF…');
+    try {
+      const lib = await loadPdfLib();
+      const holder = h('div', { style: 'position:fixed;left:-10000px;top:0;width:794px' });
+      holder.innerHTML = `<style>${DOC_CSS}</style><div class="doc">${html}</div>`;
+      document.body.append(holder);
+      try {
+        const blob = await lib().set({ margin: 8, filename, image: { type: 'jpeg', quality: 0.95 }, html2canvas: { scale: 2, useCORS: true }, jsPDF: { unit: 'mm', format: 'a4' } }).from(holder.querySelector('.doc')).outputPdf('blob');
+        const a = h('a', { href: URL.createObjectURL(blob), download: filename });
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      }
+      finally { holder.remove(); }
+    } catch (e) { toast(e.message); }
+  }
+  function showDoc(title, html, filename, back, extra = []) {
+    dialog.classList.add('wide', 'repair-dlg');
+    const sheet = h('div', { class: 'doc-sheet' });
+    sheet.innerHTML = `<style>${DOC_CSS}</style><div class="doc">${html}</div>`;
+    dialog.replaceChildren(
+      h('div', { class: 'r-head' }, h('div', { class: 'r-title' }, h('button', { type: 'button', class: 'link', onclick: back }, '← Назад'), h('h2', {}, title)),
+        h('div', { class: 'r-head-btns' }, ...extra,
+          h('button', { type: 'button', onclick: () => printPage(title, html) }, 'Печать'),
+          h('button', { type: 'button', class: 'primary', onclick: () => downloadPdf(html, filename) }, 'Скачать PDF'))),
+      sheet);
+    if (!dialog.open) dialog.showModal();
+  }
+  async function docsDialog(r, back) {
+    const company = await companyOf();
+    const c = await api(`/repairs/${r.id}/contract`);
+    const again = () => docsDialog(r, back);
+    const docs = [
+      { name: 'Договор', state: c.signed ? `Подписан ${when(c.signed.signed_at)}` : 'Не подписан', ok: !!c.signed,
+        open: () => showDoc(c.signed ? `Договор №${c.signed.number}` : 'Договор', contractHtml(c, c.signed), `EcoCars-dogovor-${r.id}.pdf`, again,
+          [h('button', { type: 'button', class: c.signed ? '' : 'primary', onclick: () => contractDialog(r, () => openRepair(r.id), again) }, c.signed ? 'Подписать заново' : 'Подписать')]) },
+      { name: 'Накладная', state: `${r.items.length} строк · ${money(r.total)}`, ok: r.items.length > 0,
+        open: () => showDoc(`Накладная №${r.id}`, invoiceHtml(r, company), `EcoCars-nakladnaya-${r.id}.pdf`, again) },
+      ...(['closed', 'issued'].includes(r.status) ? [{ name: 'Акт выполненных работ', state: 'Для выдачи машины', ok: true,
+        open: () => showDoc(`Акт №${r.id}`, actHtml(r, company), `EcoCars-akt-${r.id}.pdf`, again) }] : []),
+    ];
+    dialog.classList.add('wide', 'repair-dlg');
+    dialog.replaceChildren(
+      h('div', { class: 'r-head' }, h('div', { class: 'r-title' }, h('button', { type: 'button', class: 'link', onclick: back }, '← К заявке'), h('h2', {}, `Документы · заявка №${r.id}`)),
+        h('div', { class: 'r-head-btns' }, h('button', { type: 'button', class: 'link close-x', onclick: () => dialog.close(), 'aria-label': 'Закрыть' }, '✕'))),
+      h('div', { class: 'doc-list' }, docs.map((d) => h('button', { type: 'button', class: 'doc-card', onclick: d.open },
+        docIcon(), h('span', { class: 'doc-name' }, d.name), h('span', { class: `doc-state${d.ok ? ' ok' : ''}` }, d.state), h('span', { class: 'doc-open' }, 'Открыть и скачать →')))));
     if (!dialog.open) dialog.showModal();
   }
   const companyOf = async () => ({ company_name: meta.company_name, company_details: meta.company_details ?? '' });
@@ -392,25 +507,29 @@ export function initService(ui) {
   async function renderRepairs() {
     const list = await api('/repairs');
     const search = h('input', { type: 'search', placeholder: 'Поиск: №, клиент, телефон, госномер', style: 'max-width:340px' });
-    const chips = h('div', { class: 'chips' });
+    // Три простые вкладки; точный статус — в выпадающем списке, только если нужен.
+    const chips = h('div', { class: 'list-tabs' });
     const body = h('div');
     const counts = (fn) => list.filter(fn).length;
-    const FILTERS = [
-      ['mine', 'Ждут меня', (r) => r.owner === 'admin'],
-      ['active', 'В работе', (r) => !['issued', 'refused'].includes(r.status)],
-      ...meta.statuses.map((s) => [s.key, s.label, (r) => r.status === s.key]),
+    const isMine = (r) => ['admin', 'cashier'].includes(r.owner);
+    const TABS = [
+      ['mine', 'Нужно действие', isMine],
+      ['active', 'В сервисе', (r) => !['issued', 'refused', 'closed'].includes(r.status)],
       ['all', 'Все', () => true],
     ];
+    const statusSel = h('select', { 'aria-label': 'Статус', onchange: () => { repairFilter = statusSel.value || 'all'; draw(); } },
+      h('option', { value: '' }, 'Любой статус'), meta.statuses.filter((x) => counts((r) => r.status === x.key)).map((x) => h('option', { value: x.key }, `${x.label} (${counts((r) => r.status === x.key)})`)));
     const draw = () => {
-      chips.replaceChildren(...FILTERS.filter(([k, , fn]) => ['mine', 'active', 'all'].includes(k) || counts(fn)).map(([k, t, fn]) =>
-        h('button', { type: 'button', class: `chip${repairFilter === k ? ' on' : ''}${k === 'mine' && counts(fn) ? ' hot' : ''}`, onclick: () => { repairFilter = k; draw(); } }, `${t} `, h('b', {}, counts(fn)))));
-      const fn = FILTERS.find(([k]) => k === repairFilter)?.[2] ?? (() => true);
+      statusSel.value = meta.statuses.some((x) => x.key === repairFilter) ? repairFilter : '';
+      chips.replaceChildren(...TABS.map(([k, t, fn]) =>
+        h('button', { type: 'button', class: `chip${repairFilter === k ? ' on' : ''}${k === 'mine' && counts(fn) ? ' hot' : ''}`, onclick: () => { repairFilter = k; draw(); } }, `${t} `, h('b', {}, counts(fn)))), statusSel);
+      const fn = TABS.find(([k]) => k === repairFilter)?.[2] ?? (meta.statuses.some((x) => x.key === repairFilter) ? (r) => r.status === repairFilter : () => true);
       const q = search.value.trim().toLowerCase();
       const rows = list.filter(fn).filter((r) => !q || String(r.id) === q.replace('№', '') || r.client_name.toLowerCase().includes(q) || r.phone.replace(/\D/g, '').includes(q.replace(/\D/g, '') || '#')
         || (r.car.plate ?? '').toLowerCase().replace(/\s/g, '').includes(q.replace(/\s/g, '')) || r.car.title.toLowerCase().includes(q));
       body.replaceChildren(h('div', { class: 'card' }, rows.length ? h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, '№'), h('th', {}, 'Клиент'), h('th', {}, 'Машина'), h('th', {}, 'Мастер'), h('th', {}, 'Статус'), h('th', { class: 'num' }, 'Сумма'), h('th', { class: 'num' }, 'Оплачено'))),
-        h('tbody', {}, rows.map((r) => h('tr', { class: `clickable${r.owner === 'admin' ? ' mine' : ''}`, onclick: () => openRepair(r.id, renderRepairs) },
+        h('tbody', {}, rows.map((r) => h('tr', { class: `clickable${isMine(r) ? ' mine' : ''}`, onclick: () => openRepair(r.id, renderRepairs) },
           h('td', {}, h('b', {}, r.id), h('div', { class: 'muted' }, when(r.created_at))),
           h('td', {}, r.client_name, h('div', { class: 'muted' }, r.phone)),
           h('td', {}, r.car.title, ' ', plate(r.car)),
@@ -421,14 +540,14 @@ export function initService(ui) {
         : h('div', { class: 'empty' }, repairFilter === 'mine' ? 'Сейчас от вас ничего не ждут.' : 'Заявок нет.')));
     };
     search.addEventListener('input', draw);
-    view.replaceChildren(h('h1', {}, 'Заявки'), h('p', { class: 'sub-title' }, 'Каждая машина в сервисе. Жёлтым отмечены заявки, где ждут вашего действия.'),
+    view.replaceChildren(h('h1', {}, 'Заявки'), h('p', { class: 'sub-title' }, 'Каждая машина в сервисе. Жёлтым отмечены заявки, где нужно ваше действие: позвонить, принять оплату, выдать машину.'),
       h('div', { class: 'toolbar' }, h('button', { class: 'primary big', onclick: () => newRepair((r) => { renderRepairs(); openRepair(r.id, renderRepairs); }) }, '+ Новая заявка'), search),
       chips, body);
     draw();
   }
 
   /* ---------- Клиенты ---------- */
-  const clientForm = (c, after) => openForm(c ? 'Изменить клиента' : 'Новый клиент', (f) => {
+  const clientForm = (c, after, onCancel) => openForm(c ? 'Изменить клиента' : 'Новый клиент', (f) => {
     const v = (k, attrs = {}) => h('input', { value: c?.[k] ?? '', ...attrs });
     const el = { last_name: v('last_name', { required: true }), first_name: v('first_name', { required: true }), middle_name: v('middle_name'), birth_date: v('birth_date', { type: 'date' }),
       phone: v('phone', { required: true, type: 'tel' }), passport: v('passport'), passport_issued: v('passport_issued'), address: v('address') };
@@ -437,15 +556,15 @@ export function initService(ui) {
       h('div', { class: 'row three' }, field('Дата рождения', el.birth_date), field('Телефон', el.phone), field('Паспорт', el.passport)),
       field('Кем и когда выдан паспорт', el.passport_issued), field('Адрес', el.address), field('Заметка', note));
     return () => ({ ...Object.fromEntries(Object.entries(el).map(([k, x]) => [k, x.value])), note: note.value });
-  }, async (d) => { const out = c ? await api(`/clients/${c.id}`, 'PUT', d) : await api('/clients', 'POST', d); toast('Сохранено'); after?.(out); });
-  const carForm = (clientId, car, after) => openForm(car ? 'Изменить машину' : 'Добавить машину', (f) => {
+  }, async (d) => { const out = c ? await api(`/clients/${c.id}`, 'PUT', d) : await api('/clients', 'POST', d); toast('Сохранено'); after?.(out); }, 'Сохранить', onCancel);
+  const carForm = (clientId, car, after, onCancel) => openForm(car ? 'Изменить машину' : 'Добавить машину', (f) => {
     const v = (k, attrs = {}) => h('input', { value: car?.[k] ?? '', ...attrs });
     const el = { brand: v('brand', { required: true }), model: v('model'), year: v('year', { type: 'number' }), vin: v('vin', { maxlength: 17, style: 'text-transform:uppercase' }),
       plate: v('plate', { style: 'text-transform:uppercase' }), tech_passport: v('tech_passport'), color: v('color') };
     f.append(h('div', { class: 'row three' }, field('Марка', el.brand), field('Модель', el.model), field('Год', el.year)),
       h('div', { class: 'row two' }, field('VIN-код', el.vin), field('Госномер', el.plate)), h('div', { class: 'row two' }, field('Техпаспорт', el.tech_passport), field('Цвет', el.color)));
     return () => Object.fromEntries(Object.entries(el).map(([k, x]) => [k, x.value]));
-  }, async (d) => { if (car) await api(`/cars/${car.id}`, 'PUT', d); else await api(`/clients/${clientId}/cars`, 'POST', d); toast('Сохранено'); after?.(); });
+  }, async (d) => { if (car) await api(`/cars/${car.id}`, 'PUT', d); else await api(`/clients/${clientId}/cars`, 'POST', d); toast('Сохранено'); after?.(); }, 'Сохранить', onCancel);
 
   async function openClient(id, after) {
     const c = await api(`/clients/${id}`);

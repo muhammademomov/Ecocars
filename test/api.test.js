@@ -348,14 +348,16 @@ test('демо-данные: загрузка в пустую базу и уда
     assert.equal((await call('/api/demo', 'POST')).status, 409);
     const st2 = (await call('/api/demo')).data;
     assert.equal(st2.loaded, true);
-    assert.match(st2.logins, /admin/);
     assert.ok((await call('/api/repairs')).data.length >= 10);
-    assert.ok((await call('/api/users')).data.length >= 5);
+    // вход один — директор; мастера демо — сотрудники
+    assert.equal((await call('/api/users')).data.length, 1);
+    assert.equal((await call('/api/service/meta')).data.masters.length, 2);
     // свои записи не удаляются вместе с демо
     assert.equal((await call('/api/demo', 'DELETE')).status, 200);
     assert.deepEqual((await call('/api/clients')).data.map((c) => c.last_name), ['Моев']);
     assert.equal((await call('/api/repairs')).data.length, 0);
     assert.deepEqual((await call('/api/users')).data.map((u) => u.login), ['boss']);
+    assert.equal((await call('/api/employees')).data.length, 0);
   } finally { close(); }
 });
 
