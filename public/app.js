@@ -10,13 +10,6 @@ for (const el of [dialog, view]) {
   el.replaceChildren = (...nodes) => original(...nodes.flat().filter((n) => n != null && n !== false));
 }
 
-let units = [];
-const factor = (k) => ({ g: 1, kg: 1000, ml: 1, l: 1000, pcs: 1 })[k] ?? 1;
-const unitLabel = (k) => units.find((u) => u.key === k)?.label ?? k;
-const unitsOfFamily = (matUnit) => {
-  const fam = units.find((u) => u.key === matUnit)?.family;
-  return units.filter((u) => u.family === fam);
-};
 const fmt = (n, d = 2) => Number(n).toLocaleString('ru-RU', { maximumFractionDigits: d });
 const money = (n) => `${fmt(n)} ${CURRENCY}`;
 
@@ -40,7 +33,7 @@ async function api(path, method = 'GET', body) {
   if (res.status === 204) return null;
   const data = await res.json();
   if (res.status === 401 && data.code === 'auth' && !path.startsWith('/auth/')) { location.reload(); }
-  if (!res.ok) { const err = new Error(data.error || 'Ошибка запроса'); err.code = data.code; throw err; }
+  if (!res.ok) { const err = new Error(data.error || 'Ошибка запроса'); err.code = data.code; err.extra = data.extra; throw err; }
   return data;
 }
 
@@ -54,20 +47,29 @@ function toast(msg) {
 }
 
 // Форма в модальном окне. build(form) возвращает функцию, собирающую данные.
+// Кнопка сохранения показывает загрузку и не нажимается повторно, пока сервер не ответил.
+function busy(btn, on) {
+  btn.disabled = on;
+  btn.classList.toggle('busy', on);
+  btn.setAttribute('aria-busy', on ? 'true' : 'false');
+}
 function openForm(title, build, onSubmit, submitLabel = 'Сохранить', onCancel = null) {
   const err = h('div', { class: 'error' });
   const form = h('form', { method: 'dialog' });
   const collect = build(form);
+  const submit = h('button', { type: 'submit', class: 'primary' }, submitLabel);
   form.append(err, h('div', { class: 'dialog-actions' },
-    h('button', { type: 'button', onclick: () => { dialog.close(); onCancel?.(); } }, 'Отмена'),
-    h('button', { type: 'submit', class: 'primary' }, submitLabel)));
+    h('button', { type: 'button', onclick: () => { dialog.close(); onCancel?.(); } }, 'Отмена'), submit));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (submit.disabled) return;
     err.textContent = '';
+    busy(submit, true);
     try {
       await onSubmit(collect());
-      dialog.close();
+      if (dialog.contains(form)) dialog.close();
     } catch (ex) { err.textContent = ex.message; }
+    finally { busy(submit, false); }
   });
   dialog.classList.remove('repair-dlg');
   dialog.replaceChildren(h('h2', {}, title), form);
@@ -76,731 +78,37 @@ function openForm(title, build, onSubmit, submitLabel = 'Сохранить', on
 
 const field = (label, input) => h('div', { class: 'field' }, h('label', {}, label), input);
 
-function confirmDialog(message, onYes, label = 'Удалить') {
+function confirmDialog(message, onYes, label = 'Удалить', { danger = true } = {}) {
+  const yes = h('button', {
+    class: danger ? 'primary danger' : 'primary', onclick: async () => {
+      if (yes.disabled) return;
+      busy(yes, true);
+      try { await onYes(); if (dialog.contains(yes)) dialog.close(); } catch (e) { dialog.close(); toast(e.message); } finally { busy(yes, false); }
+    },
+  }, label);
+  dialog.classList.remove('repair-dlg');
   dialog.replaceChildren(
     h('h2', {}, 'Подтверждение'), h('p', {}, message),
-    h('div', { class: 'dialog-actions' },
-      h('button', { onclick: () => dialog.close() }, 'Отмена'),
-      h('button', {
-        class: 'primary danger', onclick: async () => {
-          try { await onYes(); dialog.close(); } catch (e) { dialog.close(); toast(e.message); }
-        },
-      }, label)));
-  dialog.showModal();
+    h('div', { class: 'dialog-actions' }, h('button', { onclick: () => dialog.close() }, 'Отмена'), yes));
+  if (!dialog.open) dialog.showModal();
 }
 
-// Строка состава: сырьё, количество, единица (единицы подбираются под выбранное сырьё).
-function ingredientRow(materials, ing, { onChange } = {}) {
-  const mat = h('select', { required: true }, materials.map((m) => h('option', { value: m.id, selected: ing?.material_id === m.id }, m.name)));
-  const amount = h('input', { type: 'number', min: 0, step: 'any', required: true, placeholder: 'Количество', value: ing?.amount ?? '' });
-  const unit = h('select', {});
-  const fillUnits = (keep) => {
-    const m = materials.find((x) => x.id === Number(mat.value));
-    unit.replaceChildren(...unitsOfFamily(m.unit).map((u) => h('option', { value: u.key, selected: u.key === (keep ?? m.unit) }, u.label)));
-  };
-  fillUnits(ing?.unit);
-  mat.addEventListener('change', () => { fillUnits(); onChange?.(); });
-  amount.addEventListener('input', () => onChange?.());
-  unit.addEventListener('change', () => onChange?.());
-  const row = h('div', { class: 'ing' }, mat, amount, unit,
-    h('button', { type: 'button', class: 'link danger', title: 'Убрать', onclick: () => { row.remove(); onChange?.(); } }, '✕'));
-  return row;
-}
-
-const readRows = (list) => [...list.children].map((r) => {
-  const [mat, amount, unit] = r.querySelectorAll('select, input');
-  return { material_id: Number(mat.value), amount: amount.value, unit: unit.value };
-});
-
-/* ---------- Сырьё ---------- */
-async function renderMaterials() {
-  const items = await api('/materials');
-  const edit = (m) => openForm(m ? 'Изменить сырьё' : 'Новое сырьё', (form) => {
-    const name = h('input', { required: true, value: m?.name ?? '', placeholder: 'Например: Порошок' });
-    const unit = h('select', {}, units.map((u) => h('option', { value: u.key, selected: m?.unit === u.key }, u.label)));
-    const qty = h('input', { type: 'number', min: 0, step: 'any', required: true, value: m?.initial_quantity ?? 0 });
-    const price = h('input', { type: 'number', min: 0, step: 'any', required: true, value: m?.price ?? 0 });
-    const priceLabel = h('label', {}, `Цена за 1 ${unitLabel(m?.unit ?? units[0].key)}, ${CURRENCY}`);
-    unit.addEventListener('change', () => { priceLabel.textContent = `Цена за 1 ${unitLabel(unit.value)}, ${CURRENCY}`; });
-    const sum = h('div', { class: 'hint' });
-    const showSum = () => {
-      const q = Number(qty.value) || 0;
-      const p = Number(price.value) || 0;
-      sum.textContent = `Итого сумма: ${money(q * p)}`
-        + (m ? ` · использовано в производстве ${fmt(m.used_quantity, 3)} ${unitLabel(m.unit)}, остаток ${fmt(Math.max(0, q - m.used_quantity), 3)} ${unitLabel(m.unit)}` : '');
-    };
-    [qty, price].forEach((i) => i.addEventListener('input', showSum));
-    showSum();
-    form.append(
-      field('Название', name),
-      h('div', { class: 'row two' }, field('Единица измерения', unit), field('Количество', qty)),
-      h('div', { class: 'field' }, priceLabel, price),
-      sum);
-    return () => ({ name: name.value, unit: unit.value, initial_quantity: qty.value, price: price.value });
-  }, async (data) => {
-    await api(m ? `/materials/${m.id}` : '/materials', m ? 'PUT' : 'POST', data);
-    toast('Сохранено');
-    route();
-  });
-
-  const sumOf = (qtyOf) => items.reduce((sum, m) => sum + qtyOf(m) * m.price, 0);
-
-  view.replaceChildren(
-    h('h1', {}, 'Сырьё'),
-    h('p', { class: 'sub-title' }, `Что хранится на складе и идёт в производство. Цены и суммы указаны в ${CURRENCY}`),
-    h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }),
-      h('button', { class: 'primary', onclick: () => edit(null) }, '+ Добавить сырьё')),
-    h('div', { class: 'card' }, items.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {},
-          h('th', {}, 'Название'), h('th', {}, 'Единица измерения'), h('th', { class: 'num' }, 'Количество'),
-          h('th', { class: 'num' }, 'Цена за ед.'), h('th', { class: 'num' }, 'Итого сумма'),
-          h('th', { class: 'num rest' }, 'Остаток'), h('th', { class: 'num rest' }, 'Остаток по сумме'), h('th', {}))),
-        h('tbody', {}, items.map((m) => h('tr', {},
-          h('td', {}, m.name),
-          h('td', {}, unitLabel(m.unit)),
-          h('td', { class: 'num' }, fmt(m.initial_quantity, 3)),
-          h('td', { class: 'num' }, fmt(m.price)),
-          h('td', { class: 'num' }, fmt(m.initial_quantity * m.price)),
-          h('td', { class: 'num rest strong', title: `Использовано в производстве: ${fmt(m.used_quantity, 3)} ${unitLabel(m.unit)}` }, `${fmt(m.quantity, 3)} ${unitLabel(m.unit)}`),
-          h('td', { class: 'num rest strong' }, fmt(m.quantity * m.price)),
-          h('td', { class: 'actions' },
-            h('button', { class: 'link', onclick: () => edit(m) }, 'Изменить'),
-            h('button', { class: 'link danger', onclick: () => confirmDialog(`Удалить «${m.name}»?`, async () => { await api(`/materials/${m.id}`, 'DELETE'); toast('Удалено'); route(); }) }, 'Удалить'))))),
-        h('tfoot', {}, h('tr', {},
-          h('td', { colspan: 4 }, 'Итого'),
-          h('td', { class: 'num' }, fmt(sumOf((m) => m.initial_quantity))),
-          h('td', {}),
-          h('td', { class: 'num' }, fmt(sumOf((m) => m.quantity))),
-          h('td', {}))))
-      : h('div', { class: 'empty' }, 'Сырья пока нет. Нажмите «Добавить сырьё».')));
-}
-
-/* ---------- Продукты ---------- */
-async function renderProducts() {
-  const [products, materials] = await Promise.all([api('/products'), api('/materials')]);
-
-  const showProduct = (p) => {
-    dialog.replaceChildren(
-      h('h2', {}, p.name),
-      ...(p.description ? [h('p', { class: 'sub-title' }, p.description)] : []),
-      h('div', { class: 'card' },
-        p.ingredients.length ? h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, 'Сырьё'), h('th', { class: 'num' }, 'Количество'), h('th', { class: 'num' }, 'Цена за ед.'), h('th', { class: 'num' }, 'Стоимость'))),
-          h('tbody', {}, p.ingredients.map((i) => h('tr', {},
-            h('td', {}, i.material_name),
-            h('td', { class: 'num' }, `${fmt(i.amount, 3)} ${unitLabel(i.unit)}`),
-            h('td', { class: 'num' }, `${money(i.material_price)} / ${unitLabel(i.material_unit)}`),
-            h('td', { class: 'num' }, money(i.cost))))))
-          : h('div', { class: 'empty' }, 'Состав не указан'),
-        h('div', { class: 'total' }, h('span', {}, 'Себестоимость'), h('span', {}, money(p.total_cost)))),
-      h('div', { class: 'dialog-actions' },
-        h('button', { onclick: () => dialog.close() }, 'Закрыть'),
-        h('button', { class: 'primary', onclick: () => { dialog.close(); editProduct(p); } }, 'Изменить')));
-    dialog.showModal();
-  };
-
-  const editProduct = (p) => {
-    if (!materials.length) { toast('Сначала добавьте сырьё в разделе «Сырьё»'); return; }
-    openForm(p ? 'Изменить продукт' : 'Новый продукт', (form) => {
-      const name = h('input', { required: true, value: p?.name ?? '', placeholder: 'Например: Витамин C' });
-      const desc = h('textarea', { rows: 2 }, p?.description ?? '');
-      const list = h('div', {});
-      const addRow = (ing) => list.append(ingredientRow(materials, ing));
-      (p?.ingredients.length ? p.ingredients : [null]).forEach(addRow);
-      form.append(field('Название продукта', name), field('Описание', desc),
-        h('label', {}, 'Состав на 1 единицу продукта: какое сырьё и сколько используется'), list,
-        h('button', { type: 'button', onclick: () => addRow(null) }, '+ Добавить сырьё в состав'));
-      return () => ({ name: name.value, description: desc.value, ingredients: readRows(list) });
-    }, async (data) => {
-      await api(p ? `/products/${p.id}` : '/products', p ? 'PUT' : 'POST', data);
-      toast('Сохранено');
-      route();
-    });
-  };
-
-  view.replaceChildren(
-    h('h1', {}, 'Продукты'),
-    h('p', { class: 'sub-title' }, 'Что производит завод и из какого сырья'),
-    h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }),
-      h('button', { class: 'primary', onclick: () => editProduct(null) }, '+ Добавить продукт')),
-    h('div', { class: 'card' }, products.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'Продукт'), h('th', {}, 'Состав'), h('th', { class: 'num' }, 'Себестоимость'), h('th', {}))),
-        h('tbody', {}, products.map((p) => h('tr', { class: 'clickable', onclick: () => showProduct(p) },
-          h('td', {}, p.name),
-          h('td', {}, h('span', { class: 'badge' }, `${p.ingredients.length} вид. сырья`)),
-          h('td', { class: 'num' }, money(p.total_cost)),
-          h('td', { class: 'actions', onclick: (e) => e.stopPropagation() },
-            h('button', { class: 'link', onclick: () => editProduct(p) }, 'Изменить'),
-            h('button', { class: 'link danger', onclick: () => confirmDialog(`Удалить продукт «${p.name}»?`, async () => { await api(`/products/${p.id}`, 'DELETE'); toast('Удалено'); route(); }) }, 'Удалить'))))))
-      : h('div', { class: 'empty' }, 'Продуктов пока нет. Нажмите «Добавить продукт».')));
-}
-
-/* ---------- Производство ---------- */
+/* ---------- Даты ---------- */
 const fmtDate = (d) => new Date(`${d}T00:00:00`).toLocaleDateString('ru-RU');
 const today = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
-const round = (n) => +Number(n).toFixed(6);
-
-async function renderProduction() {
-  const [runs, products, materials] = await Promise.all([api('/production'), api('/products'), api('/materials')]);
-
-  const showRun = (r) => {
-    dialog.replaceChildren(
-      h('h2', {}, `${r.product_name} × ${fmt(r.quantity, 3)}`),
-      h('p', { class: 'sub-title' }, `Выпущено ${fmtDate(r.produced_at)}${r.note ? ` · ${r.note}` : ''}`),
-      h('label', {}, 'Что использовано'),
-      h('div', { class: 'card' },
-        h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, 'Сырьё'), h('th', { class: 'num' }, 'Использовано'), h('th', { class: 'num' }, 'Цена за ед.'), h('th', { class: 'num' }, 'Стоимость'))),
-          h('tbody', {}, r.items.map((i) => h('tr', {},
-            h('td', {}, i.material_name),
-            h('td', { class: 'num' }, `${fmt(i.amount, 3)} ${unitLabel(i.unit)}`),
-            h('td', { class: 'num' }, `${money(i.price)} / ${unitLabel(i.material_unit)}`),
-            h('td', { class: 'num' }, money(i.cost)))))),
-        h('div', { class: 'total' }, h('span', {}, 'Себестоимость партии'), h('span', {}, money(r.total_cost))),
-        h('div', { class: 'total' }, h('span', {}, 'Себестоимость 1 единицы'), h('span', {}, money(r.unit_cost)))),
-      h('div', { class: 'dialog-actions' },
-        h('button', { class: 'danger', onclick: () => confirmDialog('Отменить этот выпуск? Использованное сырьё вернётся на склад.', async () => { await api(`/production/${r.id}`, 'DELETE'); toast('Выпуск отменён, сырьё возвращено'); route(); }, 'Отменить выпуск') }, 'Отменить выпуск'),
-        h('div', { class: 'spacer', style: 'flex:1' }),
-        h('button', { class: 'primary', onclick: () => dialog.close() }, 'Закрыть')));
-    dialog.showModal();
-  };
-
-  const addRun = () => {
-    if (!products.length) { toast('Сначала добавьте продукт в разделе «Продукты»'); return; }
-    openForm('Новое производство', (form) => {
-      const prod = h('select', { required: true }, products.map((p) => h('option', { value: p.id }, p.name)));
-      const qty = h('input', { type: 'number', min: 0, step: 'any', required: true, value: 1 });
-      const date = h('input', { type: 'date', required: true, value: today() });
-      const note = h('input', { placeholder: 'Необязательно: партия, смена, заметка' });
-      const list = h('div', {});
-      const warn = h('div', { class: 'error' });
-      let edited = false;
-
-      const checkStock = () => {
-        const need = new Map();
-        for (const r of readRows(list)) {
-          const m = materials.find((x) => x.id === r.material_id);
-          const a = Number(r.amount);
-          if (!m || !(a > 0)) continue;
-          need.set(m.id, (need.get(m.id) ?? 0) + (a * factor(r.unit)) / factor(m.unit));
-        }
-        const lacks = [...need].map(([id, n]) => ({ m: materials.find((x) => x.id === id), n })).filter(({ m, n }) => n > m.quantity + 1e-9);
-        warn.textContent = lacks.map(({ m, n }) => `Не хватает «${m.name}»: нужно ${fmt(n, 3)} ${unitLabel(m.unit)}, на складе ${fmt(m.quantity, 3)} ${unitLabel(m.unit)}`).join('\n');
-      };
-      const rowOpts = { onChange: () => { edited = true; checkStock(); } };
-      const addRow = (ing) => list.append(ingredientRow(materials, ing, rowOpts));
-      const fillFromRecipe = () => {
-        const p = products.find((x) => x.id === Number(prod.value));
-        const q = Number(qty.value) > 0 ? Number(qty.value) : 1;
-        list.replaceChildren();
-        for (const i of p.ingredients) addRow({ material_id: i.material_id, unit: i.unit, amount: round(i.amount * q) });
-        edited = false;
-        checkStock();
-      };
-      prod.addEventListener('change', fillFromRecipe);
-      qty.addEventListener('input', () => { if (!edited) fillFromRecipe(); });
-      fillFromRecipe();
-
-      warn.style.whiteSpace = 'pre-line';
-      form.append(
-        field('Какой продукт произведён', prod),
-        h('div', { class: 'row two' }, field('Сколько единиц произведено', qty), field('Дата', date)),
-        h('label', {}, 'Что использовано (подставляется по составу продукта, можно изменить)'), list,
-        h('button', { type: 'button', onclick: () => { addRow(null); edited = true; checkStock(); } }, '+ Добавить сырьё'),
-        warn,
-        h('div', { class: 'field', style: 'margin-top:14px' }, h('label', {}, 'Примечание'), note));
-      return () => ({ product_id: Number(prod.value), quantity: qty.value, produced_at: date.value, note: note.value, items: readRows(list) });
-    }, async (data) => {
-      await api('/production', 'POST', data);
-      toast('Выпуск записан, сырьё списано со склада');
-      route();
-    }, 'Записать выпуск');
-  };
-
-  view.replaceChildren(
-    h('h1', {}, 'Производство'),
-    h('p', { class: 'sub-title' }, 'Выпуск продукции: что произведено и сколько сырья ушло'),
-    h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }),
-      h('button', { class: 'primary', onclick: addRun }, '+ Добавить производство')),
-    h('div', { class: 'card' }, runs.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'Дата'), h('th', {}, 'Продукт'), h('th', { class: 'num' }, 'Количество'), h('th', {}, 'Использовано'), h('th', { class: 'num' }, 'Себестоимость'), h('th', { class: 'num' }, 'За 1 ед.'))),
-        h('tbody', {}, runs.map((r) => h('tr', { class: 'clickable', onclick: () => showRun(r) },
-          h('td', {}, fmtDate(r.produced_at)),
-          h('td', {}, r.product_name),
-          h('td', { class: 'num' }, fmt(r.quantity, 3)),
-          h('td', {}, h('span', { class: 'badge' }, `${r.items.length} вид. сырья`)),
-          h('td', { class: 'num' }, money(r.total_cost)),
-          h('td', { class: 'num' }, money(r.unit_cost))))))
-      : h('div', { class: 'empty' }, 'Выпусков пока нет. Нажмите «Добавить производство».')));
-}
-
-/* ---------- Продажи ---------- */
 const addDays = (date, n) => {
   const d = new Date(`${date}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + Number(n || 0));
   return d.toISOString().slice(0, 10);
 };
 const daysBetween = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000);
-// Долг и просрочка считаются по остатку оплаты заявки (balance), а не по статусу доставки.
-// Просрочка: только по доставленным заявкам с льготой, у которых остался долг после срока оплаты.
-const overdueDays = (r) => (r.grace_days && r.debt > 0.005 ? Math.max(0, daysBetween(r.due_date, today())) : 0);
-const PAYMENT_LABELS = { unpaid: 'Не оплачено', partial: 'Частично', paid: 'Оплачено' };
-const payBadge = (r) => (r.payment_status ? h('span', { class: `badge p-${r.payment_status}` }, PAYMENT_LABELS[r.payment_status]) : h('span', { class: 'muted' }, '—'));
-const payCell = (r) => (r.status === 'cancelled' ? h('span', { class: 'muted' }, '—') : h('div', {}, payBadge(r),
-  r.payment_status === 'partial' ? h('div', { class: 'muted' }, `оплачено ${fmt(r.paid)}, осталось ${fmt(r.balance)}`) : null,
-  r.payment_status === 'unpaid' ? h('div', { class: 'muted' }, r.status === 'delivered' ? `долг ${fmt(r.debt)}` : `к оплате ${fmt(r.balance)}`) : null));
-
-let orderStatuses = [];
-const statusLabel = (k) => orderStatuses.find((x) => x.key === k)?.label ?? k;
-const statusBadge = (k) => h('span', { class: `badge s-${k}` }, statusLabel(k));
-
-// Фильтры хранятся между перерисовками
-const orderFilter = { q: '', status: '', payment: '', manager: '', product: '', overdue: false };
-
-const dueCell = (r) => {
-  if (!r.grace_days) return h('span', { class: 'muted' }, 'Без отсрочки');
-  const late = overdueDays(r);
-  return h('div', {},
-    h('div', {}, `${r.grace_days} дн. · до ${fmtDate(r.due_date)}`),
-    late ? h('div', { class: 'late' }, `Просрочено на ${late} дн.`) : null);
-};
-
-async function renderSales() {
-  const [orders, products, customerList, stockList] = await Promise.all([api('/orders'), api('/products'), api('/customers'), api('/stock')]);
-  const managers = [...new Set(orders.map((r) => r.manager))].sort((a, b) => a.localeCompare(b, 'ru'));
-  const customers = customerList.map((c) => c.name).sort((a, b) => a.localeCompare(b, 'ru'));
-  const productNames = [...new Set(orders.map((r) => r.product_name))].sort((a, b) => a.localeCompare(b, 'ru'));
-
-  const showSale = async (r0) => {
-    const r = { ...r0, ...(await api(`/orders/${r0.id}`)) };
-    const row = (label, value) => [h('div', { class: 'k' }, label), h('div', { class: 'v' }, value)];
-    const statusSel = h('select', {}, orderStatuses.map((st) => h('option', { value: st.key, selected: st.key === r.status }, st.label)));
-    const setStatus = async (force = false) => {
-      try { await api(`/orders/${r.id}/status`, 'PUT', { status: statusSel.value, force }); toast('Статус обновлён'); dialog.close(); route(); } catch (e) {
-        if (e.code === 'stock') {
-          const want = statusSel.value;
-          statusSel.value = r.status;
-          confirmDialog(`${e.message}. Всё равно передать?`, async () => { statusSel.value = want; await setStatus(true); }, 'Всё равно');
-        } else toast(e.message);
-      }
-    };
-    statusSel.addEventListener('change', () => {
-      // уходит со склада: предупреждаем, если товара по учёту не хватает
-      const leaving = statusSel.value === 'delivered' && r.status !== 'delivered';
-      const st = stockList.find((x) => x.id === r.product_id);
-      void leaving; void st; // нехватку товара проверяет сервер и просит подтверждение
-      setStatus();
-    });
-    dialog.replaceChildren(
-      h('h2', {}, `Продажа № ${r.id}`),
-      h('div', { class: 'card-grid' },
-        ...row('Товар', r.product_name), ...row('Заказчик', r.customer),
-        ...row('Количество', fmt(r.quantity, 3)), ...row('Цена за ед.', money(r.price)),
-        ...row('Сумма', h('b', {}, money(r.total))),
-        ...row('Менеджер (ответственный)', r.manager), ...row('Дата заявки', fmtDate(r.sold_at)), ...(r.delivered_at ? row('Доставлена', fmtDate(r.delivered_at)) : []),
-        ...row('Статус заявки', statusSel),
-        ...row('Оплата', r.status === 'cancelled' ? '—' : h('div', {}, payBadge(r), h('span', { style: 'margin-left:8px' }, `оплачено ${money(r.paid)}`, r.balance > 0.005 ? h('b', { style: 'margin-left:8px' }, `осталось ${money(r.balance)}`) : null))),
-        ...row('Срок льготы', r.grace_days ? `${r.grace_days} дн.` : 'Без отсрочки'),
-        ...row(r.delivered_at ? 'Оплатить до' : 'Оплатить до (предварительно)', h('div', {}, fmtDate(r.due_date), overdueDays(r) ? h('span', { class: 'late', style: 'margin-left:8px' }, `просрочено на ${overdueDays(r)} дн.`) : null)),
-        ...(r.note ? row('Примечание', r.note) : [])),
-      r.legacy_paid ? h('div', { class: 'hint', style: 'margin-top:10px' }, 'Эта заявка была отмечена оплаченной до появления привязки к кассе.') : null,
-      r.payments.length ? h('div', {},
-        h('label', { style: 'margin-top:14px' }, 'Оплаты по заявке (из кассы)'),
-        h('div', { class: 'card' }, h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, 'Ордер'), h('th', {}, 'Способ'), h('th', {}, 'Принял'), h('th', { class: 'num' }, 'Сумма'))),
-          h('tbody', {}, r.payments.map((x) => h('tr', {}, h('td', {}, h('div', {}, x.number), h('div', { class: 'muted' }, fmtDate(x.entry_date))), h('td', {}, methodLabel(x.method)), h('td', {}, x.responsible), h('td', { class: 'num pos' }, fmt(x.amount)))))))) : null,
-      r.status !== 'cancelled' && r.balance > 0.005 ? h('div', { class: 'hint', style: 'margin-top:10px' }, 'Деньги от заказчика вносит бухгалтер в «Бухгалтерия → Касса → + Приход»: выберите заказчика и сумму, заявка закроется сама.') : null,
-      h('div', { class: 'dialog-actions' },
-        h('button', { class: 'danger', onclick: () => confirmDialog(`Удалить продажу № ${r.id}?`, async () => { await api(`/orders/${r.id}`, 'DELETE'); toast('Удалено'); route(); }) }, 'Удалить'),
-        h('div', { style: 'flex:1' }),
-        h('button', { onclick: () => dialog.close() }, 'Закрыть'),
-        h('button', { class: 'primary', onclick: () => { dialog.close(); editSale(r); } }, 'Изменить')));
-    dialog.showModal();
-  };
-
-  const editSale = (r) => {
-    if (!products.length) { toast('Сначала добавьте продукт в разделе «Продукты»'); return; }
-    openForm(r ? `Изменить продажу № ${r.id}` : 'Новая продажа', (form) => {
-      const prod = h('select', { required: true }, r && !r.product_id ? h('option', { value: '' }, `«${r.product_name}» удалён, выберите товар`) : null, products.map((p) => h('option', { value: p.id, selected: p.id === r?.product_id }, p.name)));
-      const customer = h('input', { required: true, value: r?.customer ?? '', list: 'dl-customers', placeholder: 'Название организации или имя' });
-      const qty = h('input', { type: 'number', min: 0, step: 'any', required: true, value: r?.quantity ?? '' });
-      const price = h('input', { type: 'number', min: 0, step: 'any', required: true, value: r?.price ?? '' });
-      const manager = h('input', { required: true, value: r?.manager ?? (() => { try { return localStorage.getItem('merosi.manager') ?? ''; } catch { return ''; } })(), list: 'dl-managers', placeholder: 'Кто оформил и отвечает' });
-      const date = h('input', { type: 'date', required: true, value: r?.sold_at ?? today() });
-      const grace = h('input', { type: 'number', min: 0, max: 3650, step: 1, required: true, value: r?.grace_days ?? 0 });
-      const status = h('select', {}, orderStatuses.map((st) => h('option', { value: st.key, selected: st.key === (r?.status ?? 'new') }, st.label)));
-      const delivered = h('input', { type: 'date', value: r?.delivered_at ?? '' });
-      const deliveredField = field('Дата доставки (с неё идёт срок льготы)', delivered);
-      const toggleDelivered = () => { deliveredField.style.display = status.value === 'delivered' ? '' : 'none'; if (status.value === 'delivered' && !delivered.value) delivered.value = r?.delivered_at ?? today(); };
-      status.addEventListener('change', toggleDelivered);
-      const note = h('input', { value: r?.note ?? '', placeholder: 'Необязательно' });
-      const hint = h('div', { class: 'hint' });
-      const cost = h('div', { class: 'hint' });
-      const stockHint = h('div', { class: 'hint' });
-      const force = h('input', { type: 'checkbox' });
-      const forceRow = h('label', { class: 'check', style: 'display:flex;gap:8px;align-items:center;color:var(--text);margin:6px 0' }, force, 'Отгрузить, даже если товара на складе не хватает (он был до начала учёта)');
-      const refresh = () => {
-        const total = (Number(qty.value) || 0) * (Number(price.value) || 0);
-        const g = Number(grace.value) || 0;
-        hint.textContent = `Сумма: ${money(total)}` + (date.value ? ` · оплатить до ${fmtDate(addDays(date.value, g))}` : '');
-        const p = products.find((x) => x.id === Number(prod.value));
-        cost.textContent = p?.ingredients.length ? `Себестоимость по составу: ${money(p.total_cost)} (при выпуске 1 единицы)` : '';
-        // наличие на складе: свою же заявку в резерве не считаем второй раз
-        const st = stockList.find((x) => x.id === Number(prod.value));
-        if (st) {
-          const own = r && r.product_id === st.id && ['new', 'warehouse'].includes(r.status) ? r.quantity : 0;
-          const avail = st.available + own;
-          const need = Number(qty.value) || 0;
-          stockHint.textContent = `На складе: в наличии ${fmt(st.on_hand, 3)}, доступно для заявки ${fmt(avail, 3)}` + (need > avail + 1e-9 ? ` · не хватает ${fmt(need - avail, 3)}` : '');
-          stockHint.className = need > avail + 1e-9 ? 'error' : 'hint';
-        } else stockHint.textContent = '';
-      };
-      [prod, qty, price, date, grace].forEach((i) => i.addEventListener('input', refresh));
-      // за заказчиком закреплён куратор: подставляем его, если менеджер ещё не указан
-      customer.addEventListener('change', () => {
-        const c = customerList.find((x) => x.name.toLowerCase() === customer.value.trim().toLowerCase());
-        if (c?.manager) manager.value = c.manager;
-      });
-      refresh();
-      form.append(
-        h('datalist', { id: 'dl-customers' }, customers.map((c) => h('option', { value: c }))),
-        h('datalist', { id: 'dl-managers' }, managers.map((m) => h('option', { value: m }))),
-        h('div', { class: 'row two' }, field('Товар', prod), field('Заказчик (из списка или новый)', customer)),
-        h('div', { class: 'row two' }, field('Количество', qty), field(`Цена за единицу, ${CURRENCY}`, price)),
-        h('div', { class: 'row two' }, field('Менеджер (ответственный)', manager), field('Статус', status)),
-        h('div', { class: 'row two' }, field('Дата заявки', date), field('Срок льготы, дней', grace)),
-        deliveredField,
-        hint, cost, stockHint, forceRow, field('Примечание', note));
-      const toggleForce = () => { forceRow.style.display = status.value === 'delivered' ? '' : 'none'; };
-      status.addEventListener('change', toggleForce); toggleForce();
-      toggleDelivered();
-      return () => ({ force: force.checked,
-        product_id: Number(prod.value), customer: customer.value, quantity: qty.value, price: price.value,
-        manager: manager.value, status: status.value, sold_at: date.value, delivered_at: status.value === 'delivered' ? delivered.value : '', grace_days: grace.value, note: note.value,
-      });
-    }, async (data) => {
-      await api(r ? `/orders/${r.id}` : '/orders', r ? 'PUT' : 'POST', data);
-      try { localStorage.setItem('merosi.manager', data.manager.trim()); } catch { /* без сохранения */ }
-      toast('Сохранено');
-      route();
-    });
-  };
-
-  const matches = (r) => {
-    const q = orderFilter.q.trim().toLowerCase();
-    if (q && !(String(r.id) === q || [r.product_name, r.customer, r.manager].some((v) => v.toLowerCase().includes(q)))) return false;
-    if (orderFilter.status && r.status !== orderFilter.status) return false;
-    if (orderFilter.payment && r.payment_status !== orderFilter.payment) return false;
-    if (orderFilter.manager && r.manager !== orderFilter.manager) return false;
-    if (orderFilter.product && r.product_name !== orderFilter.product) return false;
-    if (orderFilter.overdue && !(r.grace_days && overdueDays(r) > 0)) return false;
-    return true;
-  };
-
-  const tableBox = h('div', { class: 'card' });
-  const summary = h('div', { class: 'summary' });
-  const drawTable = () => {
-    const rows = orders.filter(matches);
-    const live = rows.filter((r) => r.status !== 'cancelled');
-    summary.textContent = `Найдено: ${rows.length} из ${orders.length} · сумма без отменённых: ${money(live.reduce((sum, r) => sum + r.total, 0))} · долг по доставленным: ${money(live.reduce((sum, r) => sum + r.debt, 0))}`;
-    tableBox.replaceChildren(rows.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {},
-          h('th', {}, 'ID'), h('th', {}, 'Товар'), h('th', {}, 'Заказчик'), h('th', { class: 'num' }, 'Количество'),
-          h('th', { class: 'num' }, 'Цена'), h('th', { class: 'num' }, 'Сумма'), h('th', {}, 'Менеджер'),
-          h('th', {}, 'Заявка'), h('th', {}, 'Оплата'), h('th', {}, 'Срок льготы'))),
-        h('tbody', {}, rows.map((r) => h('tr', { class: 'clickable', onclick: () => showSale(r) },
-          h('td', {}, h('div', {}, `№ ${r.id}`), h('div', { class: 'muted' }, fmtDate(r.sold_at))),
-          h('td', {}, r.product_name),
-          h('td', {}, r.customer),
-          h('td', { class: 'num' }, fmt(r.quantity, 3)),
-          h('td', { class: 'num' }, fmt(r.price)),
-          h('td', { class: 'num strong' }, fmt(r.total)),
-          h('td', {}, r.manager),
-          h('td', {}, statusBadge(r.status)),
-          h('td', {}, payCell(r)),
-          h('td', {}, dueCell(r))))))
-      : h('div', { class: 'empty' }, orders.length ? 'По вашему запросу ничего не найдено.' : 'Продаж пока нет. Нажмите «Добавить продажу».'));
-  };
-
-  const search = h('input', { type: 'search', placeholder: 'Поиск: ID, товар, заказчик, менеджер', value: orderFilter.q });
-  search.addEventListener('input', () => { orderFilter.q = search.value; drawTable(); });
-  const select = (key, all, options) => {
-    const el = h('select', {}, h('option', { value: '' }, all), options.map(([v, label]) => h('option', { value: v, selected: orderFilter[key] === v }, label)));
-    el.addEventListener('change', () => { orderFilter[key] = el.value; drawTable(); });
-    return el;
-  };
-  const overdue = h('input', { type: 'checkbox', checked: orderFilter.overdue });
-  overdue.addEventListener('change', () => { orderFilter.overdue = overdue.checked; drawTable(); });
-  const reset = h('button', { onclick: () => { Object.assign(orderFilter, { q: '', status: '', payment: '', manager: '', product: '', overdue: false }); route(); } }, 'Сбросить');
-
-  view.replaceChildren(
-    h('h1', {}, 'Заявки'),
-    h('p', { class: 'sub-title' }, `Заявка идёт от менеджера на склад и далее доставляется заказчику. Оплата приходит через кассу и видна в каждой заявке. Суммы в ${CURRENCY}`),
-    h('div', { class: 'toolbar' },
-      h('div', { class: 'spacer' }),
-      h('button', { class: 'primary', onclick: () => editSale(null) }, '+ Добавить продажу')),
-    h('div', { class: 'filters' },
-      search,
-      select('status', 'Все статусы заявки', orderStatuses.map((st) => [st.key, st.label])),
-      select('payment', 'Любая оплата', Object.entries(PAYMENT_LABELS)),
-      select('manager', 'Все менеджеры', managers.map((m) => [m, m])),
-      select('product', 'Все товары', productNames.map((n) => [n, n])),
-      h('label', { class: 'check' }, overdue, 'Только просроченные'),
-      reset),
-    summary, tableBox);
-  drawTable();
-}
-
-/* ---------- Заказчики ---------- */
-async function renderCustomers() {
-  const [customers, orders, cash] = await Promise.all([api('/customers'), api('/orders'), api('/cash')]);
-  const sum = (list, f = (o) => o.total) => list.reduce((t, o) => t + f(o), 0);
-  const statsOf = (c) => {
-    const all = orders.filter((o) => o.customer_id === c.id);
-    const live = all.filter((o) => o.status !== 'cancelled');
-    const shipped = live.filter((o) => o.status === 'delivered');
-    const payments = cash.filter((e) => e.kind === 'income' && e.customer_id === c.id && ['Оплата от заказчика', 'Предоплата'].includes(e.category));
-    const allocatedShipped = sum(payments, (e) => sum(e.allocations.filter((a) => shipped.some((o) => o.id === a.order_id)), (a) => a.amount));
-    return {
-      all, payments,
-      count: all.length,
-      total: sum(shipped),
-      paid: sum(shipped, (o) => o.paid),
-      inWork: sum(live.filter((o) => o.status !== 'delivered')),
-      inWorkCount: live.filter((o) => o.status !== 'delivered').length,
-      debt: sum(shipped, (o) => o.debt),
-      overdue: sum(shipped.filter((o) => overdueDays(o) > 0), (o) => o.debt),
-      advance: Math.max(0, sum(payments, (e) => e.amount) - allocatedShipped),
-    };
-  };
-
-  const edit = (c) => openForm(c ? 'Изменить заказчика' : 'Новый заказчик', (form) => {
-    const people = [...new Set([...orders.map((o) => o.manager), ...customers.map((x) => x.manager)])].filter(Boolean).sort((a, b) => a.localeCompare(b, 'ru'));
-    const f = {
-      name: h('input', { required: true, value: c?.name ?? '', placeholder: 'Название организации или имя' }),
-      contact_person: h('input', { value: c?.contact_person ?? '', placeholder: 'Необязательно' }),
-      phone: h('input', { type: 'tel', value: c?.phone ?? '', placeholder: '+992 ...' }),
-      address: h('input', { value: c?.address ?? '', placeholder: 'Город, улица' }),
-      manager: h('input', { value: c?.manager ?? '', list: 'dl-cust-managers', placeholder: 'Менеджер, который ведёт этого заказчика' }),
-      note: h('textarea', { rows: 2 }, c?.note ?? ''),
-    };
-    form.append(
-      field('Название', f.name),
-      h('div', { class: 'row two' }, field('Контактное лицо', f.contact_person), field('Телефон', f.phone)),
-      field('Адрес', f.address),
-      field('Ответственный менеджер (куратор)', f.manager),
-      h('datalist', { id: 'dl-cust-managers' }, people.map((m) => h('option', { value: m }))),
-      field('Примечание', f.note));
-    return () => Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
-  }, async (data) => {
-    await api(c ? `/customers/${c.id}` : '/customers', c ? 'PUT' : 'POST', data);
-    toast('Сохранено');
-    route();
-  });
-
-  // Акт сверки: что отгрузили, что оплатили и какой остаток долга на каждую дату.
-  const reconcile = (c) => {
-    const st = statsOf(c);
-    const from = h('input', { type: 'date', value: '' });
-    const to = h('input', { type: 'date', value: today() });
-    const box = h('div', { id: 'print-area' });
-    const draw = () => {
-      const events = [];
-      for (const o of st.all.filter((x) => x.status === 'delivered')) {
-        events.push({ date: o.delivered_at ?? o.sold_at, id: o.id, text: `Заявка № ${o.id}: ${o.product_name} × ${fmt(o.quantity, 3)}`, debit: o.total, credit: 0 });
-        if (o.legacy_paid) events.push({ date: o.delivered_at ?? o.sold_at, id: o.id + 0.5, text: `Оплата заявки № ${o.id} (до ввода кассы)`, debit: 0, credit: o.total });
-      }
-      for (const e of st.payments) events.push({ date: e.entry_date, id: 1e6 + e.id, text: `${e.number}: ${e.category}${e.allocations.length ? ` (заявки ${e.allocations.map((a) => `№ ${a.order_id}`).join(', ')})` : ' (аванс)'}`, debit: 0, credit: e.amount });
-      events.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
-      const lo = from.value || '0000-01-01'; const hi = to.value || '9999-12-31';
-      const opening = events.filter((e) => e.date < lo).reduce((t, e) => t + e.debit - e.credit, 0);
-      let run = opening;
-      const rows = events.filter((e) => e.date >= lo && e.date <= hi).map((e) => { run += e.debit - e.credit; return { ...e, run }; });
-      box.replaceChildren(
-        h('h3', { class: 'print-title' }, `Акт сверки взаиморасчётов`),
-        h('div', { class: 'muted' }, `Заказчик: ${c.name} · период: ${from.value ? fmtDate(from.value) : 'с начала'} – ${to.value ? fmtDate(to.value) : 'по сегодня'} · суммы в ${CURRENCY}`),
-        h('div', { class: 'card', style: 'margin-top:10px' }, h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, 'Дата'), h('th', {}, 'Операция'), h('th', { class: 'num' }, 'Отгружено'), h('th', { class: 'num' }, 'Оплачено'), h('th', { class: 'num' }, 'Долг'))),
-          h('tbody', {},
-            h('tr', {}, h('td', {}, ''), h('td', { class: 'strong' }, 'Остаток на начало'), h('td', {}, ''), h('td', {}, ''), h('td', { class: 'num strong' }, fmt(opening))),
-            rows.map((e) => h('tr', {}, h('td', {}, fmtDate(e.date)), h('td', { class: 'wrap' }, e.text), h('td', { class: 'num' }, e.debit ? fmt(e.debit) : ''), h('td', { class: 'num pos' }, e.credit ? fmt(e.credit) : ''), h('td', { class: 'num' }, fmt(e.run)))),
-            h('tr', { class: 'total-row' }, h('td', {}, ''), h('td', { class: 'strong' }, 'Итого за период'), h('td', { class: 'num strong' }, fmt(rows.reduce((t, e) => t + e.debit, 0))), h('td', { class: 'num strong' }, fmt(rows.reduce((t, e) => t + e.credit, 0))), h('td', { class: 'num strong' }, fmt(run)))))),
-        h('div', { class: 'strong', style: 'margin-top:10px' }, run > 0.005 ? `Задолженность заказчика на конец периода: ${money(run)}` : run < -0.005 ? `Аванс заказчика на конец периода: ${money(-run)}` : 'Взаиморасчёты закрыты, долга нет'),
-        h('div', { class: 'sign-row' }, h('span', {}, 'От поставщика: ____________'), h('span', {}, 'От заказчика: ____________')));
-    };
-    from.addEventListener('input', draw); to.addEventListener('input', draw);
-    draw();
-    dialog.replaceChildren(
-      h('h2', { class: 'no-print' }, 'Акт сверки'),
-      h('div', { class: 'row two no-print' }, field('С даты', from), field('По дату', to)),
-      box,
-      h('div', { class: 'dialog-actions no-print' },
-        h('button', { onclick: () => { dialog.close(); showCustomer(c); } }, 'Назад'),
-        h('div', { style: 'flex:1' }),
-        h('button', { class: 'primary', onclick: () => window.print() }, 'Печать')));
-    dialog.classList.add('wide');
-    if (!dialog.open) dialog.showModal();
-  };
-
-  const showCustomer = (c) => {
-    const st = statsOf(c);
-    const row = (label, value) => [h('div', { class: 'k' }, label), h('div', { class: 'v' }, value || '—')];
-    dialog.replaceChildren(
-      h('h2', {}, c.name),
-      h('div', { class: 'card-grid' },
-        ...row('Контактное лицо', c.contact_person), ...row('Телефон', c.phone), ...row('Адрес', c.address),
-        ...row('Куратор (менеджер)', c.manager),
-        ...(c.note ? row('Примечание', c.note) : []),
-        ...row('Заявок', String(st.count)), ...row('Отгружено (доставлено) на сумму', money(st.total)), ...row('Оплачено', money(st.paid)),
-        ...(st.inWorkCount ? row('Ещё не доставлено', `${st.inWorkCount} заявок на ${money(st.inWork)}`) : []),
-        ...row('Долг (не оплачено)', h('b', {}, money(st.debt))),
-        ...(st.overdue ? row('Из них просрочено', h('span', { class: 'late' }, money(st.overdue))) : []),
-        ...(st.advance > 0.005 ? row('Аванс (оплачено вперёд)', h('span', { class: 'pos' }, money(st.advance))) : [])),
-      h('label', { style: 'margin-top:16px' }, 'Заявки заказчика'),
-      st.all.length
-        ? h('div', { class: 'card' }, h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, 'ID'), h('th', {}, 'Товар'), h('th', { class: 'num' }, 'Сумма'), h('th', {}, 'Заявка'), h('th', {}, 'Оплата'), h('th', {}, 'Срок льготы'))),
-          h('tbody', {}, st.all.map((o) => h('tr', {},
-            h('td', {}, h('div', {}, `№ ${o.id}`), h('div', { class: 'muted' }, fmtDate(o.sold_at))),
-            h('td', {}, `${o.product_name} × ${fmt(o.quantity, 3)}`),
-            h('td', { class: 'num' }, fmt(o.total)),
-            h('td', {}, statusBadge(o.status)),
-            h('td', {}, payCell(o)),
-            h('td', {}, dueCell(o)))))))
-        : h('div', { class: 'hint' }, 'Продаж пока нет'),
-      h('div', { class: 'dialog-actions' },
-        h('button', { class: 'danger', onclick: () => confirmDialog(`Удалить заказчика «${c.name}»?`, async () => { await api(`/customers/${c.id}`, 'DELETE'); toast('Удалено'); route(); }) }, 'Удалить'),
-        h('div', { style: 'flex:1' }),
-        h('button', { onclick: () => dialog.close() }, 'Закрыть'),
-        h('button', { onclick: () => reconcile(c) }, 'Акт сверки'),
-        h('button', { class: 'primary', onclick: () => { dialog.close(); edit(c); } }, 'Изменить')));
-    dialog.showModal();
-  };
-
-  const search = h('input', { type: 'search', placeholder: 'Поиск: название, контактное лицо, телефон, куратор' });
-  const tableBox = h('div', { class: 'card' });
-  const draw = () => {
-    const q = search.value.trim().toLowerCase();
-    const rows = customers.filter((c) => !q || [c.name, c.contact_person, c.phone, c.address, c.manager].some((v) => v.toLowerCase().includes(q)));
-    tableBox.replaceChildren(rows.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {},
-          h('th', {}, 'Название'), h('th', {}, 'Куратор'), h('th', {}, 'Контактное лицо'), h('th', {}, 'Телефон'),
-          h('th', { class: 'num' }, 'Заявок'), h('th', { class: 'num' }, 'Отгружено'), h('th', { class: 'num' }, 'Оплачено'), h('th', { class: 'num' }, 'Долг'))),
-        h('tbody', {}, rows.map((c) => {
-          const st = statsOf(c);
-          return h('tr', { class: 'clickable', onclick: () => showCustomer(c) },
-            h('td', {}, c.name), h('td', {}, c.manager || '—'), h('td', {}, c.contact_person || '—'), h('td', {}, c.phone || '—'),
-            h('td', { class: 'num' }, String(st.count)),
-            h('td', { class: 'num' }, fmt(st.total)),
-            h('td', { class: 'num pos' }, fmt(st.paid)),
-            h('td', { class: 'num' }, h('div', { style: st.debt ? 'font-weight:700' : '' }, fmt(st.debt)),
-              st.overdue ? h('div', { class: 'late' }, `просрочено ${fmt(st.overdue)}`) : null));
-        })))
-      : h('div', { class: 'empty' }, customers.length ? 'По вашему запросу ничего не найдено.' : 'Заказчиков пока нет. Нажмите «Добавить заказчика» или добавьте продажу: новый заказчик появится сам.'));
-  };
-  search.addEventListener('input', draw);
-
-  view.replaceChildren(
-    h('h1', {}, 'Заказчики'),
-    h('p', { class: 'sub-title' }, `Кому мы продаём: контакты, куратор, отгружено, оплачено и долг. Суммы в ${CURRENCY}`),
-    h('div', { class: 'toolbar' }, search, h('div', { class: 'spacer' }),
-      h('button', { class: 'primary', onclick: () => edit(null) }, '+ Добавить заказчика')),
-    tableBox);
-  draw();
-}
-
-/* ---------- Просрочки ---------- */
-const overdueFilter = { q: '', manager: '', from: '', to: '' };
-
-async function renderOverdue() {
-  const orders = (await api('/orders')).filter((r) => r.grace_days && overdueDays(r) > 0);
-  const managers = [...new Set(orders.map((r) => r.manager))].sort((a, b) => a.localeCompare(b, 'ru'));
-
-  const matches = (r) => {
-    const q = overdueFilter.q.trim().toLowerCase();
-    if (q && !r.customer.toLowerCase().includes(q)) return false;
-    if (overdueFilter.manager && r.manager !== overdueFilter.manager) return false;
-    const d = overdueDays(r);
-    if (overdueFilter.from !== '' && d < Number(overdueFilter.from)) return false;
-    if (overdueFilter.to !== '' && d > Number(overdueFilter.to)) return false;
-    return true;
-  };
-
-  const showCustomer = (g) => {
-    dialog.replaceChildren(
-      h('h2', {}, g.customer),
-      h('div', { class: 'card' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'ID'), h('th', {}, 'Товар'), h('th', { class: 'num' }, 'Долг'), h('th', {}, 'Менеджер'), h('th', {}, 'Оплата'), h('th', {}, 'Срок льготы'))),
-        h('tbody', {}, g.orders.map((o) => h('tr', {},
-          h('td', {}, h('div', {}, `№ ${o.id}`), h('div', { class: 'muted' }, fmtDate(o.sold_at))),
-          h('td', {}, `${o.product_name} × ${fmt(o.quantity, 3)}`),
-          h('td', { class: 'num' }, h('div', {}, fmt(o.debt)), o.debt < o.total - 0.005 ? h('div', { class: 'muted' }, `из ${fmt(o.total)}`) : null),
-          h('td', {}, o.manager),
-          h('td', {}, payCell(o)),
-          h('td', {}, dueCell(o))))))),
-      h('div', { class: 'dialog-actions' }, h('div', { style: 'flex:1' }), h('button', { onclick: () => dialog.close() }, 'Закрыть')));
-    dialog.showModal();
-  };
-
-  const tableBox = h('div', { class: 'card' });
-  const summary = h('div', { class: 'summary' });
-  const draw = () => {
-    const byCustomer = new Map();
-    for (const r of orders.filter(matches)) {
-      const key = r.customer_id ?? r.customer;
-      if (!byCustomer.has(key)) byCustomer.set(key, { customer: r.customer, orders: [] });
-      byCustomer.get(key).orders.push(r);
-    }
-    const groups = [...byCustomer.values()].map((g) => ({
-      ...g,
-      total: g.orders.reduce((t, o) => t + o.debt, 0),
-      maxDays: Math.max(...g.orders.map(overdueDays)),
-      managers: [...new Set(g.orders.map((o) => o.manager))].join(', '),
-    })).sort((a, b) => b.maxDays - a.maxDays);
-    summary.textContent = `Заказчиков с просрочкой: ${groups.length} · заявок: ${groups.reduce((t, g) => t + g.orders.length, 0)} · сумма: ${money(groups.reduce((t, g) => t + g.total, 0))}`;
-    tableBox.replaceChildren(groups.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {},
-          h('th', {}, 'Заказчик'), h('th', {}, 'Менеджер'), h('th', { class: 'num' }, 'Заявок'),
-          h('th', { class: 'num' }, 'Сумма долга'), h('th', { class: 'num' }, 'Макс. просрочка'))),
-        h('tbody', {}, groups.map((g) => h('tr', { class: 'clickable', onclick: () => showCustomer(g) },
-          h('td', {}, g.customer), h('td', {}, g.managers),
-          h('td', { class: 'num' }, String(g.orders.length)),
-          h('td', { class: 'num strong' }, fmt(g.total)),
-          h('td', { class: 'num' }, h('span', { class: 'late' }, `${g.maxDays} дн.`))))))
-      : h('div', { class: 'empty' }, orders.length ? 'По вашему запросу ничего не найдено.' : 'Просроченных заявок нет.'));
-  };
-
-  const search = h('input', { type: 'search', placeholder: 'Поиск по заказчику', value: overdueFilter.q });
-  search.addEventListener('input', () => { overdueFilter.q = search.value; draw(); });
-  const manager = h('select', {}, h('option', { value: '' }, 'Все менеджеры'),
-    managers.map((m) => h('option', { value: m, selected: overdueFilter.manager === m }, m)));
-  manager.addEventListener('change', () => { overdueFilter.manager = manager.value; draw(); });
-  const days = (key, placeholder) => {
-    const el = h('input', { type: 'number', min: 0, step: 1, placeholder, value: overdueFilter[key], style: 'width:130px' });
-    el.addEventListener('input', () => { overdueFilter[key] = el.value; draw(); });
-    return el;
-  };
-  const reset = h('button', { onclick: () => { Object.assign(overdueFilter, { q: '', manager: '', from: '', to: '' }); route(); } }, 'Сбросить');
-
-  view.replaceChildren(
-    h('h1', {}, 'Просрочки'),
-    h('p', { class: 'sub-title' }, `Заказчики, которые не оплатили в срок льготы. Суммы в ${CURRENCY}`),
-    h('div', { class: 'filters flexed' }, search, manager, days('from', 'Просрочка от, дн.'), days('to', 'до, дн.'), reset),
-    summary, tableBox);
-  draw();
-}
 
 /* ---------- HR: сотрудники ---------- */
 let hrKinds = { payments: [], vacations: [] };
+const ROLE_LIST = [['admin', 'Администратор'], ['master', 'Мастер'], ['accountant', 'Бухгалтер'], ['director', 'Директор']];
 const kindLabel = (list, k) => list.find((x) => x.key === k)?.label ?? k;
 const initials = (name) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
 const avatar = (e, size = 56) => e.photo
@@ -847,7 +155,7 @@ const editEmployee = (e, after) => openForm(e ? 'Изменить сотрудн
   name.addEventListener('input', () => { if (!photo) drawPhoto(); });
   drawPhoto();
   const f = {
-    position: h('input', { value: e?.position ?? '', placeholder: 'Например: оператор линии' }),
+    position: h('input', { value: e?.position ?? '', placeholder: 'Например: мастер-электрик' }),
     phone: h('input', { type: 'tel', value: e?.phone ?? '', placeholder: '+992 ...' }),
     hire_date: h('input', { type: 'date', required: true, value: e?.hire_date ?? today() }),
     dismissed_at: h('input', { type: 'date', value: e?.dismissed_at ?? '' }),
@@ -885,54 +193,114 @@ function showEmployee(id) {
       ? h('div', { class: 'card' }, h('table', {}, h('thead', {}, h('tr', {}, head.map((t) => h('th', { class: t.endsWith('*') ? 'num' : '' }, t.replace('*', ''))))), h('tbody', {}, rows)))
       : h('div', { class: 'hint' }, empty);
 
+    const accountsTJS = async () => (await api('/accounts')).filter((a) => a.active && a.currency === 'TJS');
+    // Зарплата — начисление за период (сумма считается из дней; другая сумма — только с примечанием).
+    // Аванс и премия выдаются сразу из кассы. К выплате по зарплате = начислено − авансы за период.
     const addPayment = async () => {
-      const accts = (await api('/accounts')).filter((a) => a.active && a.currency === 'TJS');
-      let revealForce = () => {};
-      return openForm('Новая выплата', (form) => {
-      const [from, to] = monthRange();
-      const kind = h('select', {}, hrKinds.payments.map((k) => h('option', { value: k.key }, k.label)));
-      const pf = h('input', { type: 'date', required: true, value: from });
-      const pt = h('input', { type: 'date', required: true, value: to });
-      const days = h('input', { type: 'number', min: 0, max: 366, step: 1, required: true, value: e.work_days_month });
-      const amount = h('input', { type: 'number', min: 0, step: 'any', required: true, value: Math.round(e.daily_rate * e.work_days_month * 100) / 100 });
-      const paidAt = h('input', { type: 'date', required: true, value: today() });
-      const note = h('input', { placeholder: 'Необязательно' });
-      const hint = h('div', { class: 'hint' });
-      const toCash = h('input', { type: 'checkbox', checked: accts.length > 0 });
-      const acct = h('select', {}, accts.map((a) => h('option', { value: a.id, selected: a.key === 'cash' }, a.name)));
-      const force = h('input', { type: 'checkbox' });
-      const forceRow = h('label', { class: 'check', style: 'display:none;gap:8px;align-items:center;color:var(--text);margin:6px 0' }, force, 'Всё равно провести, даже если на счёте не хватает денег');
-      toCash.addEventListener('change', () => { acct.disabled = !toCash.checked; });
-      let manual = false;
-      const calc = () => {
-        hint.textContent = `Оплата за день: ${money(e.daily_rate)} · ${days.value || 0} дн. = ${money(e.daily_rate * (Number(days.value) || 0))}`;
-        if (!manual && kind.value === 'salary') amount.value = Math.round(e.daily_rate * (Number(days.value) || 0) * 100) / 100;
-      };
-      days.addEventListener('input', calc); kind.addEventListener('change', () => { manual = kind.value !== 'salary'; calc(); });
-      amount.addEventListener('input', () => { manual = true; });
-      calc();
-      form.append(field('Вид выплаты', kind),
-        h('div', { class: 'row two' }, field('Период с', pf), field('по', pt)),
-        h('div', { class: 'row two' }, field('Отработано дней', days), field(`Сумма, ${CURRENCY}`, amount)),
-        hint, h('div', { class: 'row two' }, field('Дата выплаты', paidAt), field('Примечание', note)),
-        h('label', { class: 'check', style: 'display:flex;gap:8px;align-items:center;color:var(--text);margin-top:6px' }, toCash, 'Записать расход в кассе (попадёт в ОПиУ и ДДС)'),
-        field('Со счёта', acct), forceRow);
-      revealForce = () => { forceRow.style.display = ''; };
-      return () => ({ force: force.checked, kind: kind.value, period_from: pf.value, period_to: pt.value, days: days.value, amount: amount.value, paid_at: paidAt.value, note: note.value, account_id: toCash.checked ? Number(acct.value) : '' });
-    }, async (d) => { try { await api(`/employees/${id}/payments`, 'POST', d); } catch (err) { if (err.code === 'balance') revealForce(); throw err; } toast(d.account_id ? 'Выплата записана и проведена в кассе' : 'Выплата записана'); reopen(); route(); }, 'Записать', reopen);
+      const accts = await accountsTJS();
+      let reveal = () => {};
+      return openForm('Начисление и выплата', (form) => {
+        const [from, to] = monthRange();
+        const kind = h('select', {}, hrKinds.payments.map((k) => h('option', { value: k.key }, k.label)));
+        const pf = h('input', { type: 'date', required: true, value: from });
+        const pt = h('input', { type: 'date', required: true, value: to });
+        const days = h('input', { type: 'number', min: 0, max: 31, step: 1, value: e.work_days_month });
+        const amount = h('input', { type: 'number', min: 0, step: 'any', required: true, value: Math.round(e.daily_rate * e.work_days_month * 100) / 100 });
+        const paidAt = h('input', { type: 'date', required: true, value: today() });
+        const note = h('input', { placeholder: 'Необязательно' });
+        const hint = h('div', { class: 'hint' });
+        const payNow = h('input', { type: 'checkbox' });
+        const payRow = h('label', { class: 'check' }, payNow, ' Сразу выплатить из кассы');
+        const acct = h('select', {}, accts.map((a) => h('option', { value: a.id, selected: a.key === 'cash' }, a.name)));
+        const acctField = field('Со счёта', acct);
+        const force = h('input', { type: 'checkbox' });
+        const forceRow = h('label', { class: 'check warn-row', hidden: true }, force, ' Всё равно провести, даже если на счёте не хватает денег');
+        const daysField = field('Отработано дней', days);
+        const dateLabel = h('label', {}, '');
+        const calc = () => {
+          const salary = kind.value === 'salary';
+          daysField.hidden = !salary;
+          payRow.hidden = !salary;
+          acctField.hidden = salary && !payNow.checked;
+          dateLabel.textContent = salary ? 'Дата начисления' : 'Дата выдачи';
+          const byDays = Math.round(e.daily_rate * (Number(days.value) || 0) * 100) / 100;
+          if (salary) {
+            const manual = Math.abs((Number(amount.value) || 0) - byDays) > 0.01;
+            note.required = manual;
+            note.placeholder = manual ? 'Обязательно: почему сумма не по дням' : 'Необязательно';
+            hint.textContent = `Оплата за день: ${money(e.daily_rate)} · ${days.value || 0} дн. = ${money(byDays)}${manual ? ' · сумма изменена вручную' : ''}`;
+          } else { note.required = false; hint.textContent = kind.value === 'advance' ? 'Аванс вычтется из зарплаты за этот период.' : 'Премия начисляется и выдаётся сразу.'; }
+        };
+        days.addEventListener('input', () => { amount.value = Math.round(e.daily_rate * (Number(days.value) || 0) * 100) / 100; calc(); });
+        amount.addEventListener('input', calc); kind.addEventListener('change', calc); payNow.addEventListener('change', calc);
+        calc();
+        form.append(field('Вид', kind),
+          h('div', { class: 'row two' }, field('Период с', pf), field('по', pt)),
+          h('div', { class: 'row two' }, daysField, field(`Сумма, ${CURRENCY}`, amount)),
+          hint, h('div', { class: 'row two' }, h('div', { class: 'field' }, dateLabel, paidAt), field('Примечание', note)),
+          payRow, acctField, forceRow);
+        reveal = (code) => { if (code === 'balance') forceRow.hidden = false; };
+        return () => ({ force: force.checked, kind: kind.value, period_from: pf.value, period_to: pt.value, days: days.value || 0, amount: amount.value, paid_at: paidAt.value, note: note.value,
+          account_id: kind.value !== 'salary' || payNow.checked ? Number(acct.value) : '' });
+      }, async (d) => {
+        try { await api(`/employees/${id}/payments`, 'POST', d); } catch (err) { reveal(err.code); throw err; }
+        toast(d.account_id ? 'Записано и проведено в кассе' : 'Зарплата начислена: выплатите её кнопкой «Выплатить»'); reopen(); route();
+      }, 'Записать', reopen);
+    };
+    const payOut = async (p) => {
+      const accts = await accountsTJS();
+      let reveal = () => {};
+      openForm(`Выплатить зарплату: ${e.full_name}`, (form) => {
+        const acct = h('select', {}, accts.map((a) => h('option', { value: a.id, selected: a.key === 'cash' }, a.name)));
+        const date = h('input', { type: 'date', required: true, value: today() });
+        const force = h('input', { type: 'checkbox' });
+        const forceRow = h('label', { class: 'check warn-row', hidden: true }, force, ' Всё равно провести, даже если на счёте не хватает денег');
+        form.append(h('p', {}, `Период ${fmtDate(p.period_from)} – ${fmtDate(p.period_to)}: начислено ${money(p.amount)}, авансы ${money(p.advances)}.`),
+          h('div', { class: 'pay-sum' }, h('div', { class: 'muted' }, 'К выплате'), h('div', { class: 'big' }, money(p.due))),
+          h('div', { class: 'row two' }, field('Со счёта', acct), field('Дата выплаты', date)), forceRow);
+        reveal = (code) => { if (code === 'balance') forceRow.hidden = false; };
+        return () => ({ account_id: Number(acct.value), paid_at: date.value, force: force.checked });
+      }, async (d) => { try { await api(`/employee-payments/${p.id}/pay`, 'POST', d); } catch (err) { reveal(err.code); throw err; } toast('Зарплата выплачена'); reopen(); route(); }, 'Выплатить', reopen);
     };
 
-    const addVacation = () => openForm('Новый отпуск', (form) => {
-      const kind = h('select', {}, hrKinds.vacations.map((k) => h('option', { value: k.key }, k.label)));
-      const a = h('input', { type: 'date', required: true, value: today() });
-      const b = h('input', { type: 'date', required: true, value: today() });
-      const note = h('input', { placeholder: 'Необязательно' });
-      const hint = h('div', { class: 'hint' });
-      const calc = () => { const n = daysBetween(a.value, b.value) + 1; hint.textContent = n > 0 ? `Дней: ${n} · остаток отпуска сейчас ${fmt(e.vacation_balance, 1)} дн.` : 'Дата окончания раньше начала'; };
-      a.addEventListener('input', calc); b.addEventListener('input', calc); calc();
-      form.append(field('Вид', kind), h('div', { class: 'row two' }, field('С', a), field('По (включительно)', b)), hint, field('Примечание', note));
-      return () => ({ kind: kind.value, start_date: a.value, end_date: b.value, note: note.value });
-    }, async (d) => { await api(`/employees/${id}/vacations`, 'POST', d); toast('Отпуск записан'); reopen(); route(); }, 'Записать', reopen);
+    const addVacation = () => {
+      let reveal = () => {};
+      openForm('Новый отпуск', (form) => {
+        const kind = h('select', {}, hrKinds.vacations.map((k) => h('option', { value: k.key }, k.label)));
+        const a = h('input', { type: 'date', required: true, value: today() });
+        const b = h('input', { type: 'date', required: true, value: today() });
+        const note = h('input', { placeholder: 'Необязательно' });
+        const hint = h('div', { class: 'hint' });
+        const over = h('input', { type: 'checkbox' });
+        const overRow = h('label', { class: 'check warn-row', hidden: true }, over, ' Разрешаю отпуск сверх остатка (подтверждение директора)');
+        const calc = () => {
+          const n = daysBetween(a.value, b.value) + 1;
+          const more = kind.value === 'annual' && n > e.vacation_available;
+          hint.textContent = n > 0 ? `Дней: ${n} · доступно ${fmt(e.vacation_available, 1)} дн.${more ? ' — больше остатка, нужно разрешение директора' : ''}` : 'Дата окончания раньше начала';
+          hint.className = more ? 'error' : 'hint';
+        };
+        a.addEventListener('input', calc); b.addEventListener('input', calc); kind.addEventListener('change', calc); calc();
+        form.append(field('Вид', kind), h('div', { class: 'row two' }, field('С', a), field('По (включительно)', b)), hint, field('Примечание', note), overRow);
+        reveal = (code) => { if (code === 'vacation_over' && me.role === 'director') overRow.hidden = false; };
+        return () => ({ kind: kind.value, start_date: a.value, end_date: b.value, note: note.value, confirm_over: over.checked });
+      }, async (d) => { try { await api(`/employees/${id}/vacations`, 'POST', d); } catch (err) { reveal(err.code); throw err; } toast('Отпуск записан'); reopen(); route(); }, 'Записать', reopen);
+    };
+
+    // Вход в CRM: логин, роль и пароль задаются здесь, в карточке сотрудника (только директор).
+    const editLogin = () => openForm(e.login ? 'Вход в CRM' : 'Дать вход в CRM', (form) => {
+      const login = h('input', { required: true, value: e.login?.login ?? '', autocomplete: 'off', placeholder: 'латиницей, например bahtiyor' });
+      const role = h('select', {}, ROLE_LIST.map(([k, l]) => h('option', { value: k, selected: (e.login?.role ?? (/мастер/i.test(e.position) ? 'master' : 'admin')) === k }, l)));
+      const pass = h('input', { type: 'text', autocomplete: 'new-password', required: !e.login, placeholder: e.login ? 'Пусто — не менять. Новый пароль — сброс' : 'Не короче 4 символов' });
+      const active = h('input', { type: 'checkbox', checked: e.login ? e.login.active : true });
+      const roleHint = h('div', { class: 'hint' });
+      const ROLE_HINT = { director: 'Видит всё, меняет любой статус вручную, раздаёт доступы.', admin: 'Заявки, клиенты, касса (к оплате, ПКО и РКО), документы, SMS. Без бухгалтерии и зарплат.',
+        master: 'Только свои машины: осмотр, накладная, «Ждём запчасти», «Сделано». Данных клиента не видит.', accountant: 'Касса, счета, ОПиУ, ДДС, баланс, ОС, зарплата. Заявки только смотрит.' };
+      const showHint = () => { roleHint.textContent = ROLE_HINT[role.value]; };
+      role.addEventListener('change', showHint); showHint();
+      form.append(h('div', { class: 'row two' }, field('Логин', login), field('Роль', role)), roleHint, field(e.login ? 'Новый пароль (сброс)' : 'Пароль', pass),
+        h('label', { class: 'check' }, active, ' Может входить в CRM'));
+      return () => ({ login: login.value, role: role.value, password: pass.value, active: active.checked });
+    }, async (d) => { await api(`/employees/${id}/login`, 'PUT', d); toast('Вход сохранён'); reopen(); }, 'Сохранить', reopen);
 
     const addAsset = () => openForm('Выдать основное средство', (form) => {
       const name = h('input', { required: true, placeholder: 'Например: ноутбук, телефон, инструмент' });
@@ -955,16 +323,22 @@ function showEmployee(id) {
         ...row(e.status === 'dismissed' ? 'Проработал' : 'Работает', `${e.work_days} дн. (${fmtTenure(e.work_days)})`),
         ...row('Зарплата в месяц', h('b', {}, money(e.salary))),
         ...row('Оплата за 1 день', `${money(e.daily_rate)} (÷ ${e.work_days_month} раб. дн.)`),
-        ...row('Выплачено всего', money(e.paid_total)),
-        ...row('Отпуск', `начислено ${fmt(e.vacation_accrued, 1)}, использовано ${e.vacation_used}, остаток ${fmt(e.vacation_balance, 1)} дн.${e.vacation_planned ? ` Запланировано ещё ${e.vacation_planned} дн.` : ''}`),
+        ...row('Начислено / выплачено', `${money(e.accrued_total)} / ${money(e.paid_total)}`),
+        ...row(e.salary_debt < 0 ? 'Выдано авансом' : 'Долг по зарплате', h('b', { class: e.salary_debt > 0.005 ? 'late' : '' }, money(Math.abs(e.salary_debt)))),
+        ...(me.sections.includes('access') ? row('Вход в CRM', h('span', {}, e.login ? `${e.login.login} · ${ROLE_LIST.find(([k]) => k === e.login.role)?.[1] ?? e.login.role}${e.login.active ? '' : ' · отключён'} ` : 'нет входа ',
+          h('button', { type: 'button', class: 'link', onclick: editLogin }, e.login ? 'Изменить / сбросить пароль' : 'Дать вход'))) : []),
+        ...row('Отпуск', `начислено ${fmt(e.vacation_accrued, 1)}, использовано ${e.vacation_used}, остаток ${fmt(e.vacation_balance, 1)} дн.${e.vacation_planned ? ` Запланировано ещё ${e.vacation_planned} дн.` : ''} Доступно: ${fmt(e.vacation_available, 1)} дн.`),
         ...row('Основные средства', `${e.assets_on_hand} шт. на сумму ${money(e.assets_value)}`),
         ...(e.note ? row('Примечание', e.note) : [])),
 
-      section('Зарплата и выплаты', '+ Выплата', addPayment),
-      table(['Дата', 'Вид', 'Период', 'Дней*', 'Сумма*', ''], e.payments.map((p) => h('tr', {},
-        h('td', {}, h('div', {}, fmtDate(p.paid_at)), p.cash_number ? h('div', { class: 'muted' }, `касса ${p.cash_number}`) : h('div', { class: 'muted' }, 'не в кассе')), h('td', {}, kindLabel(hrKinds.payments, p.kind)),
-        h('td', {}, `${fmtDate(p.period_from)} – ${fmtDate(p.period_to)}`), h('td', { class: 'num' }, String(p.days)),
-        h('td', { class: 'num strong' }, fmt(p.amount)), h('td', {}, del(`/employee-payments/${p.id}`, 'Удалить эту выплату?')))), 'Выплат пока нет'),
+      section('Зарплата, авансы, премии', '+ Начислить / выдать', addPayment),
+      table(['Дата', 'Вид', 'Период', 'Дней*', 'Сумма*', 'Выплачено', ''], e.payments.map((p) => h('tr', {},
+        h('td', {}, fmtDate(p.paid_at)), h('td', {}, kindLabel(hrKinds.payments, p.kind), p.note ? h('div', { class: 'muted' }, p.note) : null),
+        h('td', {}, `${fmtDate(p.period_from)} – ${fmtDate(p.period_to)}`), h('td', { class: 'num' }, p.kind === 'salary' ? String(p.days) : '—'),
+        h('td', { class: 'num strong' }, fmt(p.amount), p.kind === 'salary' && p.advances ? h('div', { class: 'muted' }, `авансы −${fmt(p.advances)}`) : null),
+        h('td', {}, p.cash_number ? h('div', {}, `${fmt(p.paid)} · ${p.cash_number}`) : p.pay_date ? h('div', {}, `${fmt(p.paid)} · ${fmtDate(p.pay_date)}`) : null,
+          p.kind === 'salary' && !p.cash_id && p.due > 0.005 ? h('button', { type: 'button', class: 'primary small', onclick: () => payOut(p) }, `Выплатить ${fmt(p.due)}`) : null),
+        h('td', {}, del(`/employee-payments/${p.id}`, 'Удалить эту запись? Её расход в кассе тоже будет удалён или аннулирован.')))), 'Начислений пока нет'),
 
       section('Отпуска', '+ Отпуск', addVacation),
       table(['Вид', 'Период', 'Дней*', ''], e.vacations.map((v) => h('tr', {},
@@ -1024,96 +398,6 @@ async function renderEmployees() {
   draw();
 }
 
-/* ---------- Дашборд ---------- */
-async function renderDashboard() {
-  const [materials, runs, orders, customers, employees, cash, stock, accounts] = await Promise.all(
-    ['/materials', '/production', '/orders', '/customers', '/employees', '/cash', '/stock', '/accounts'].map((p) => api(p)));
-  const now = today();
-  const monthKey = now.slice(0, 7);
-  const sum = (list, f) => list.reduce((t, x) => t + f(x), 0);
-
-  // Склад
-  const stockValue = sum(materials, (m) => m.quantity * m.price);
-  const low = materials.filter((m) => m.initial_quantity > 0 && m.quantity <= m.initial_quantity * 0.2)
-    .sort((a, b) => a.quantity / a.initial_quantity - b.quantity / b.initial_quantity);
-  // Производство
-  const runs30 = runs.filter((r) => daysBetween(r.produced_at, now) <= 30);
-  // Продажи
-  const live = orders.filter((o) => o.status === 'delivered');
-  const monthSales = live.filter((o) => (o.delivered_at ?? o.sold_at).slice(0, 7) === monthKey);
-  const inWork = orders.filter((o) => o.status !== 'cancelled' && o.status !== 'delivered');
-  const debtOrders = orders.filter((o) => o.debt > 0.005);
-  const overdueOrders = orders.filter((o) => overdueDays(o) > 0);
-  const byCustomer = new Map();
-  for (const o of overdueOrders) {
-    const g = byCustomer.get(o.customer) ?? { name: o.customer, total: 0, max: 0, manager: o.manager };
-    g.total += o.debt; g.max = Math.max(g.max, overdueDays(o));
-    byCustomer.set(o.customer, g);
-  }
-  const overdueTop = [...byCustomer.values()].sort((a, b) => b.max - a.max);
-  const topCustomers = customers.map((c) => ({ name: c.name, total: sum(live.filter((o) => o.customer_id === c.id), (o) => o.total) }))
-    .filter((c) => c.total > 0).sort((a, b) => b.total - a.total);
-  // Касса
-  const cashToday = cash.filter((e) => e.entry_date <= now); // будущие ордера в остаток ещё не входят
-  const cashMonth = cashToday.filter((e) => e.entry_date.slice(0, 7) === monthKey);
-  // HR
-  const staff = employees.filter((e) => e.status === 'active');
-
-  const tile = (label, value, sub, href, tone) => h('a', { class: `tile${tone ? ` ${tone}` : ''}`, href },
-    h('div', { class: 'tile-label' }, label), h('div', { class: 'tile-value' }, value), sub ? h('div', { class: 'tile-sub' }, sub) : null);
-  const list = (items, empty) => items.length ? h('ul', { class: 'dash-list' }, items) : h('div', { class: 'hint' }, empty);
-  const li = (left, right, cls) => h('li', {}, h('span', {}, left), h('span', { class: cls ?? 'strong' }, right));
-  const block = (title, href, ...body) => h('div', { class: 'card dash-block' },
-    h('div', { class: 'dash-title' }, h('h3', {}, title), h('a', { href }, 'Открыть →')), ...body);
-
-  const maxStatus = Math.max(1, ...orderStatuses.map((st) => orders.filter((o) => o.status === st.key).length));
-  const statusBars = orderStatuses.map((st) => {
-    const n = orders.filter((o) => o.status === st.key).length;
-    return h('div', { class: 'bar-row' }, h('span', { class: 'bar-label' }, st.label),
-      h('div', { class: 'bar' }, h('div', { class: `bar-fill s-${st.key}`, style: `width:${(n / maxStatus) * 100}%` })), h('span', { class: 'bar-n' }, String(n)));
-  });
-
-  view.replaceChildren(
-    h('h1', {}, 'Дашборд'),
-    h('p', { class: 'sub-title' }, `Коротко по всем разделам на ${fmtDate(now)}. Суммы в ${CURRENCY}`),
-    h('div', { class: 'tiles' },
-      tile('Отгружено за месяц', money(sum(monthSales, (o) => o.total)), `${monthSales.length} заявок · в работе ещё ${inWork.length} на ${money(sum(inWork, (o) => o.total))}`, '#/sales'),
-      tile('Долг заказчиков', money(sum(debtOrders, (o) => o.debt)), `${debtOrders.length} заявок`, '#/sales'),
-      tile('Просрочено', money(sum(overdueOrders, (o) => o.debt)), `${byCustomer.size} заказчиков`, '#/overdue', overdueOrders.length ? 'bad' : ''),
-      tile('Склад: сырьё', money(stockValue), `${materials.length} позиций${low.length ? ` · кончается: ${low.length}` : ''}`, '#/materials', low.length ? 'warn' : ''),
-      tile('Выпуск за 30 дней', `${fmt(sum(runs30, (r) => r.quantity), 0)} ед.`, `${runs30.length} выпусков · ${money(sum(runs30, (r) => r.total_cost))}`, '#/production'),
-      tile('Деньги на счетах', money(accounts.filter((a) => a.active).reduce((t, a) => t + a.value, 0)), `приход ${money(sum(cashMonth.filter((e) => e.kind === 'income'), (e) => e.amount_tjs))} · расход ${money(sum(cashMonth.filter((e) => e.kind === 'expense'), (e) => e.amount_tjs))} за месяц`, '#/accounts', accounts.some((a) => a.balance < -0.005) ? 'bad' : ''),
-      tile('Сотрудники', String(staff.length), `фонд зарплаты ${money(sum(staff, (e) => e.salary))}`, '#/employees')),
-
-    h('div', { class: 'dash-grid' },
-      block('Заявки по статусам', '#/sales', h('div', { class: 'bars' }, statusBars),
-        h('div', { class: 'dash-sep' }, 'Последние заявки'),
-        list(orders.slice(0, 5).map((o) => li(`№ ${o.id} · ${o.customer} · ${o.product_name}`, fmt(o.total))), 'Заявок пока нет')),
-      block('Просрочки', '#/overdue',
-        list(overdueTop.slice(0, 6).map((g) => li(`${g.name} (${g.manager})`, `${fmt(g.total)} · ${g.max} дн.`, 'late')), 'Просроченных заявок нет 👍')),
-      block('Склад: что заканчивается', '#/materials',
-        list(low.slice(0, 6).map((m) => li(m.name, `${fmt(m.quantity, 1)} ${unitLabel(m.unit)} из ${fmt(m.initial_quantity, 0)}`, 'late')), 'Всё в достатке')),
-      block('Готовая продукция на складе', '#/stock',
-        list([...stock].sort((a, b) => a.available - b.available).slice(0, 6).map((r) => li(r.name, `${fmt(r.on_hand, 0)} шт.${r.reserved ? ` · резерв ${fmt(r.reserved, 0)}` : ''}`, r.available <= 0 ? 'late' : 'strong')), 'Продуктов пока нет'),
-        h('div', { class: 'hint', style: 'margin-top:8px' }, `Стоимость остатка: ${money(sum(stock, (r) => r.value))}`)),
-      block('Производство', '#/production',
-        list(runs.slice(0, 5).map((r) => li(`${fmtDate(r.produced_at)} · ${r.product_name}`, `${fmt(r.quantity, 0)} ед.`)), 'Выпусков пока нет')),
-      block('Топ заказчиков', '#/customers',
-        list(topCustomers.slice(0, 5).map((c) => li(c.name, fmt(c.total))), 'Продаж пока нет'),
-        h('div', { class: 'hint', style: 'margin-top:8px' }, `Всего заказчиков: ${customers.length}`)),
-      block('Касса: последние ордера', '#/cash',
-        list(cash.slice(0, 6).map((e) => li(`${e.number} · ${e.category || e.counterparty || '—'}`, `${e.kind === 'income' ? '+' : '−'}${fmt(e.amount)}${e.currency !== 'TJS' ? ` ${e.currency}` : ''}`, e.kind === 'income' ? 'pos' : 'late')), 'Ордеров пока нет'),
-        h('div', { class: 'method-bal', style: 'margin-top:10px' }, ...accounts.filter((a) => Math.abs(a.balance) > 0.005).map((a) =>
-          h('div', { class: 'method-chip' }, h('span', {}, a.name), h('b', { class: a.balance < 0 ? 'late' : '' }, moneyIn(a.balance, a.currency)))))),
-      block('HR отдел', '#/employees',
-        list([
-          li('Работают', String(staff.length)),
-          li('Сейчас в отпуске', String(staff.filter((e) => e.on_vacation).length)),
-          li('Выплачено в этом месяце', money(sum(employees, (e) => e.paid_month))),
-          li('Основные средства на руках', `${sum(employees, (e) => e.assets_on_hand)} шт. · ${money(sum(employees, (e) => e.assets_value))}`),
-        ], ''))));
-}
-
 /* ---------- Бухгалтерия: касса ---------- */
 let cashMeta = { methods: [], categories: { income: [], expense: [] } };
 const methodLabel = (k) => cashMeta.methods.find((m) => m.key === k)?.label ?? k;
@@ -1124,36 +408,41 @@ const moneyIn = (n, c) => `${fmt(n)} ${cur(c)}`;
 const cashSum = (list) => list.reduce((t, e) => t + signed(e), 0);
 
 async function renderCash() {
-  const optional = ['/customers', '/orders', '/employees']; // у кассира нет доступа к продажам и сотрудникам: там будут пустые списки
-  const [entries, customers, orders, employees, meta, accounts, transfers, rates] = await Promise.all(['/cash', '/customers', '/orders', '/employees', '/cash/meta', '/accounts', '/transfers', '/rates'].map((p) => (optional.includes(p) ? (me?.role === 'director' ? api(p).catch(() => []) : []) : api(p))));
+  const [entries, meta, accounts, transfers, rates, employees] = await Promise.all(['/cash', '/cash/meta', '/accounts', '/transfers', '/rates', '/employees']
+    .map((p) => (p === '/employees' && !me.sections.includes('staff') ? Promise.resolve([]) : api(p))));
   cashMeta = meta;
-  const people = [...new Set([...orders.map((o) => o.manager), ...entries.map((e) => e.responsible), ...employees.filter((e) => e.status === 'active').map((e) => e.full_name)])]
+  const people = [...new Set([...entries.map((e) => e.responsible), ...employees.filter((e) => e.status === 'active').map((e) => e.full_name), me.full_name])]
     .filter(Boolean).sort((a, b) => a.localeCompare(b, 'ru'));
-  const managerOf = (name) => orders.find((o) => o.customer.toLowerCase() === name.trim().toLowerCase())?.manager; // orders идут от новых к старым
 
   const edit = (kind, e) => {
     const income = kind === 'income';
-    let revealForce = () => {};
+    let reveal = () => {};
     return openForm(`${e ? 'Изменить' : 'Новый'} ${income ? 'приходный' : 'расходный'} ордер${e ? ` ${e.number}` : ''}`, (form) => {
       const date = h('input', { type: 'date', required: true, value: e?.entry_date ?? today() });
       const amount = h('input', { type: 'number', min: 0, step: 'any', required: true, value: e?.amount ?? '' });
       const NEW = '__new__';
       const known = cashMeta.categories[kind];
-      const category = h('select', {}, h('option', { value: '' }, '— не выбрано —'),
+      const category = h('select', { required: true }, h('option', { value: '' }, '— выберите статью —'),
         known.map((c) => h('option', { value: c, selected: e?.category === c }, c)),
         e?.category && !known.includes(e.category) ? h('option', { value: e.category, selected: true }, e.category) : null,
         h('option', { value: NEW }, '➕ Новая статья…'));
       const newCategory = h('input', { maxlength: 60, placeholder: `Название новой статьи ${income ? 'прихода' : 'расхода'}`, style: 'margin-top:6px;display:none' });
+      const catHint = h('div', { class: 'hint' });
+      const S = cashMeta.special ?? {};
+      const CAT_HINT = { [S.founderIn]: 'Идёт в капитал (баланс), а не в доход ОПиУ.', [S.dividends]: 'Выплата из прибыли: уменьшает капитал, в расходы ОПиУ не входит.',
+        [S.refund]: 'Возврат денег клиенту. Возврат по заявке оформляется в самой заявке при отказе.', [S.parts]: 'Запчасти идут на склад, в расходы — через себестоимость проданного.',
+        [S.asset]: 'Покупка оборудования: в основные средства, в расходы — через амортизацию.', [S.salary]: 'Зарплату лучше выдавать из карточки сотрудника: так она гасит долг по зарплате.' };
       category.addEventListener('change', () => {
         const isNew = category.value === NEW;
         newCategory.style.display = isNew ? '' : 'none';
         newCategory.required = isNew;
+        catHint.textContent = CAT_HINT[category.value] ?? '';
         if (isNew) newCategory.focus();
       });
-      const counterparty = h('input', { value: e?.counterparty ?? '', list: 'dl-cash-customers', placeholder: income ? 'Выберите заказчика из списка' : 'Кому заплатили (необязательно)' });
-      const responsible = h('input', { required: true, value: e?.responsible ?? '', list: 'dl-cash-people', placeholder: income ? 'Менеджер, который ведёт заказчика' : 'Кто отвечает за расход' });
+      catHint.textContent = CAT_HINT[e?.category] ?? '';
+      const counterparty = h('input', { value: e?.counterparty ?? '', placeholder: income ? 'От кого деньги' : 'Кому заплатили (необязательно)' });
+      const responsible = h('input', { required: true, value: e?.responsible ?? me.full_name, list: 'dl-cash-people', placeholder: income ? 'Кто принял' : 'Кто отвечает за расход' });
       const usable = accounts.filter((a) => a.active || a.id === e?.account_id);
-      // способ (наличные, банк) и валюта выбираются отдельно; счёт нужной валюты заводится сам
       const baseOf = (a) => a.name.replace(/\s+[A-Z]{3}$/, '');
       const bases = [];
       for (const a of usable) if (!bases.some((b) => baseOf(b) === baseOf(a))) bases.push(a);
@@ -1161,7 +450,7 @@ async function renderCash() {
       const currencySel = h('select', {}, ['TJS', 'USD', 'EUR', 'RUB', 'CNY', ...accounts.map((a) => a.currency)].filter((c, i, l) => l.indexOf(c) === i)
         .map((c) => h('option', { value: c, selected: c === (current?.currency ?? 'TJS') }, c === 'TJS' ? 'Сомони (TJS)' : c === 'USD' ? 'Доллар (USD)' : c === 'EUR' ? 'Евро (EUR)' : c === 'RUB' ? 'Рубль (RUB)' : c === 'CNY' ? 'Юань (CNY)' : c)));
       const method = h('select', {}, bases.map((a) => h('option', { value: a.id, selected: current ? baseOf(a) === baseOf(current) : a === bases[0] }, baseOf(a))));
-      const rateFor = (c) => c === 'TJS' ? 1 : (rates.find((r) => r.currency === c)?.rate ?? accounts.find((a) => a.currency === c)?.rate ?? '');
+      const rateFor = (c) => (c === 'TJS' ? 1 : (rates.find((r) => r.currency === c)?.rate ?? accounts.find((a) => a.currency === c)?.rate ?? ''));
       const account = () => {
         const base = accounts.find((a) => a.id === Number(method.value));
         const c = currencySel.value;
@@ -1171,7 +460,6 @@ async function renderCash() {
       const rate = h('input', { type: 'number', min: 0, step: 'any', value: e?.rate && e.rate !== 1 ? e.rate : rateFor(currencySel.value) });
       const rateField = field('Курс', rate);
       const amountLabel = h('label', {}, '');
-      // сумма в сомони: для долларового счёта это сумма × курс; по ней оплата гасит заявки
       const tjs = () => (Number(amount.value) || 0) * (account()?.currency === 'TJS' ? 1 : Number(rate.value) || 0);
       const convHint = h('div', { class: 'hint' });
       const syncAccount = () => {
@@ -1183,106 +471,51 @@ async function renderCash() {
         convHint.textContent = foreign ? `≈ ${money(tjs())} по курсу ${fmt(Number(rate.value) || 0, 4)}` : '';
       };
       const description = h('textarea', { rows: 2, placeholder: income ? 'Необязательно: за что, комментарий' : 'Для чего этот расход' }, e?.description ?? '');
+      // «всё равно провести» (нет денег на счёте) и «задним числом» появляются, только когда сервер об этом предупредил
       const force = h('input', { type: 'checkbox' });
-      const forceRow = h('label', { class: 'check', style: 'display:none;gap:8px;align-items:center;color:var(--text);margin:6px 0' }, force, 'Всё равно провести, даже если на счёте не хватает денег');
-
-      // Оплата от заказчика: видно его неоплаченные заявки, сумма распределяется от старых к новым (можно поправить)
-      const PAY = ['Оплата от заказчика', 'Предоплата'];
-      const allocBox = h('div', { class: 'alloc' });
-      let manual = !!e?.allocations?.length;
-      let touchedResp = !!e;
-      const customerOf = () => customers.find((c) => c.name.toLowerCase() === counterparty.value.trim().toLowerCase());
-      const isPay = () => income && customerOf() && (category.value === '' || PAY.includes(category.value));
-      const orderRows = () => {
-        const c = customerOf();
-        if (!c) return [];
-        return orders.filter((o) => o.customer_id === c.id && o.status !== 'cancelled' && !o.legacy_paid)
-          .map((o) => ({ o, free: o.balance + (e?.allocations?.find((a) => a.order_id === o.id)?.amount ?? 0) }))
-          .filter((x) => x.free > 0.005)
-          .sort((a, b) => a.o.due_date.localeCompare(b.o.due_date) || a.o.id - b.o.id);
-      };
-      const inputs = new Map();
-      const total = () => [...inputs.values()].reduce((t, i) => t + (Number(i.value) || 0), 0);
-      const sumLine = h('div', { class: 'hint' });
-      const showSum = () => {
-        const pay = tjs(); const used = total();
-        sumLine.textContent = `Распределено по заявкам: ${money(used)} из ${money(pay)}` + (pay - used > 0.005 ? ` · останется авансом ${money(pay - used)}` : '');
-        sumLine.className = used > pay + 0.005 ? 'error' : 'hint';
-      };
-      const autofill = () => {
-        let left = tjs();
-        for (const { o, free } of orderRows()) {
-          const part = Math.min(left, free);
-          inputs.get(o.id).value = part > 0.005 ? +part.toFixed(2) : '';
-          left -= part;
-        }
-        showSum();
-      };
-      const drawAlloc = () => {
-        inputs.clear();
-        if (!isPay()) { allocBox.replaceChildren(); return; }
-        const rows = orderRows();
-        if (!rows.length) { allocBox.replaceChildren(h('div', { class: 'hint' }, 'У заказчика нет неоплаченных заявок: вся сумма будет записана авансом.')); return; }
-        const body = rows.map(({ o, free }) => {
-          const inp = h('input', { type: 'number', min: 0, step: 'any', max: free, placeholder: '0', value: e?.allocations?.find((a) => a.order_id === o.id)?.amount ?? '' });
-          inp.addEventListener('input', () => { manual = true; showSum(); });
-          inputs.set(o.id, inp);
-          return h('div', { class: 'alloc-row' },
-            h('div', {}, h('b', {}, `Заявка № ${o.id}`), ` · ${o.product_name}`, h('div', { class: 'muted' }, `от ${fmtDate(o.sold_at)} · оплатить до ${fmtDate(o.due_date)} · осталось ${fmt(free)}`)),
-            inp);
-        });
-        allocBox.replaceChildren(h('label', {}, 'Какие заявки оплачивает заказчик'), ...body, sumLine,
-          h('button', { type: 'button', class: 'link', onclick: () => { manual = false; autofill(); } }, 'Распределить автоматически (сначала старые)'));
-        if (!manual) autofill(); else showSum();
-      };
-      const onAccount = () => {
-        const a = account();
-        if (a && a.currency !== 'TJS') rate.value = a.rate ?? rateFor(a.currency); // курс по умолчанию текущий
-        syncAccount();
-        if (income) { if (!manual) autofill(); else showSum(); }
-      };
-      method.addEventListener('change', onAccount);
-      currencySel.addEventListener('change', onAccount);
-      rate.addEventListener('input', () => { syncAccount(); if (income) { if (!manual) autofill(); else showSum(); } });
-      if (income) {
-        responsible.addEventListener('input', () => { touchedResp = true; });
-        const onCustomer = () => {
-          const c = customerOf();
-          if (c && category.value === '') category.value = PAY[0];
-          const m = c?.manager || managerOf(counterparty.value);
-          if (c && m && !touchedResp) responsible.value = m;
-          drawAlloc();
-        };
-        counterparty.addEventListener('input', onCustomer);
-        counterparty.addEventListener('change', onCustomer);
-        category.addEventListener('change', drawAlloc);
-        amount.addEventListener('input', () => { syncAccount(); if (!manual) autofill(); else showSum(); });
-      } else amount.addEventListener('input', syncAccount);
+      const forceRow = h('label', { class: 'check warn-row', hidden: true }, force, ' Всё равно провести, даже если на счёте не хватает денег');
+      const back = h('input', { type: 'checkbox' });
+      const backRow = h('label', { class: 'check warn-row', hidden: true }, back, ' Провести задним числом (номер будет по порядку ввода)');
+      method.addEventListener('change', () => { const a = account(); if (a && a.currency !== 'TJS') rate.value = a.rate ?? rateFor(a.currency); syncAccount(); });
+      currencySel.addEventListener('change', () => { const a = account(); if (a && a.currency !== 'TJS') rate.value = a.rate ?? rateFor(a.currency); syncAccount(); });
+      rate.addEventListener('input', syncAccount);
+      amount.addEventListener('input', syncAccount);
       form.append(
         h('div', { class: 'row two' }, field('Дата', date), h('div', { class: 'field' }, amountLabel, amount)),
-        h('div', { class: 'row two' }, h('div', { class: 'field' }, h('label', {}, income ? 'Способ (куда пришли деньги)' : 'Способ (откуда деньги)'), method), field('Валюта', currencySel)),
-        rateField,
-        convHint,
-        field(income ? 'От кого (заказчик)' : 'Получатель', counterparty),
-        allocBox,
-        h('div', { class: 'field' }, h('label', {}, 'Статья'), category, newCategory),
-        field(income ? 'Агент (куратор заказчика)' : 'Ответственный', responsible),
+        h('div', { class: 'row two' }, h('div', { class: 'field' }, h('label', {}, income ? 'Куда пришли деньги' : 'Откуда деньги'), method), field('Валюта', currencySel)),
+        rateField, convHint,
+        h('div', { class: 'field' }, h('label', {}, 'Статья'), category, newCategory, catHint),
+        field(income ? 'От кого' : 'Получатель', counterparty),
+        field(income ? 'Кто принял' : 'Ответственный', responsible),
         field('Описание', description),
-        forceRow,
-        h('datalist', { id: 'dl-cash-customers' }, (income ? customers.map((c) => c.name) : []).map((n) => h('option', { value: n }))),
+        forceRow, backRow,
         h('datalist', { id: 'dl-cash-people' }, people.map((n) => h('option', { value: n }))));
-      revealForce = () => { forceRow.style.display = ''; };
+      reveal = (code) => { if (code === 'balance') forceRow.hidden = false; if (code === 'backdate') backRow.hidden = false; };
       syncAccount();
-      if (income) drawAlloc();
-      return () => ({ kind, entry_date: date.value, amount: amount.value, category: category.value === NEW ? newCategory.value : category.value, account_id: account()?.id ?? Number(method.value), currency: currencySel.value, rate: currencySel.value === 'TJS' ? 1 : rate.value,
-        counterparty: counterparty.value, responsible: responsible.value, description: description.value, force: force.checked,
-        ...(income ? { allocations: isPay() ? [...inputs].filter(([, i]) => Number(i.value) > 0).map(([id, i]) => ({ order_id: id, amount: Number(i.value) })) : [] } : {}) });
+      return () => ({ kind, entry_date: date.value, amount: amount.value, category: category.value === NEW ? newCategory.value : category.value, account_id: account()?.id ?? Number(method.value),
+        currency: currencySel.value, rate: currencySel.value === 'TJS' ? 1 : rate.value, counterparty: counterparty.value, responsible: responsible.value, description: description.value,
+        force: force.checked, backdate_ok: back.checked });
     }, async (data) => {
-      try { await api(e ? `/cash/${e.id}` : '/cash', e ? 'PUT' : 'POST', data); } catch (err) { if (err.code === 'balance') revealForce(); throw err; }
+      try { await api(e ? `/cash/${e.id}` : '/cash', e ? 'PUT' : 'POST', data); } catch (err) { reveal(err.code); throw err; }
       toast('Сохранено');
       route();
     });
   };
+
+  // Закрытие периода: бухгалтер закрывает месяц, дальше ордера за него меняет только директор.
+  const closePeriod = () => openForm('Закрыть период', (form) => {
+    const d = new Date(); d.setDate(0);
+    const month = h('input', { type: 'month', required: true, value: d.toISOString().slice(0, 7) });
+    form.append(h('p', {}, meta.closed_until ? `Сейчас закрыто по ${fmtDate(meta.closed_until)}.` : 'Закрытых периодов пока нет.'),
+      field('Закрыть месяц (включительно)', month),
+      h('div', { class: 'hint' }, 'После закрытия ордера, перемещения и выплаты за этот месяц и раньше сможет изменить только директор.'));
+    return () => ({ month: month.value });
+  }, async (d) => { await api('/periods/close', 'POST', d); toast('Период закрыт'); route(); }, 'Закрыть период');
+  const reopenPeriod = () => openForm('Открыть период', (form) => {
+    const month = h('input', { type: 'month', required: true, value: (meta.closed_until ?? today()).slice(0, 7) });
+    form.append(field('Открыть начиная с месяца', month), h('div', { class: 'hint' }, 'Этот месяц и все после него снова можно будет менять.'));
+    return () => ({ month: month.value });
+  }, async (d) => { await api('/periods/reopen', 'POST', d); toast('Период открыт'); route(); }, 'Открыть');
 
   const show = (e) => {
     const income = e.kind === 'income';
@@ -1294,13 +527,14 @@ async function renderCash() {
         ...(e.currency !== 'TJS' ? row('В сомони', `${money(e.amount_tjs)} по курсу ${fmt(e.rate, 4)}`) : []),
         ...row('Статья', e.category), ...row(income ? 'От кого' : 'Получатель', e.counterparty),
         ...row(income ? 'Агент (куратор)' : 'Ответственный', e.responsible), ...row('Счёт', e.account_name),
-        ...(income && e.customer_id ? row('Оплачены заявки', e.allocations.length ? e.allocations.map((a) => `№ ${a.order_id}: ${fmt(a.amount)}`).join(', ') + (e.amount_tjs - e.allocations.reduce((t, a) => t + a.amount, 0) > 0.005 ? ` · аванс ${fmt(e.amount_tjs - e.allocations.reduce((t, a) => t + a.amount, 0))}` : '') : 'не привязан к заявкам (аванс)') : []),
+        ...(e.repair_id ? row('Заявка', h('a', { href: '#/repairs', class: 'xlink', onclick: (ev) => { ev.preventDefault(); dialog.close(); svc.openRepair(e.repair_id); } }, `№${e.repair_id}`)) : []),
+        ...(e.annulled ? row('Статус', h('b', { class: 'late' }, 'Аннулирован')) : []),
         ...row('Описание', e.description)),
       h('div', { class: 'dialog-actions' },
-        h('button', { class: 'danger', onclick: () => confirmDialog(`Удалить ордер ${e.number}?`, async () => { await api(`/cash/${e.id}`, 'DELETE'); toast('Удалено'); route(); }) }, 'Удалить'),
+        e.annulled ? null : h('button', { class: 'danger', onclick: () => confirmDialog(`Удалить ордер ${e.number}? Если это не последний номер, ордер будет аннулирован: номер останется, сумма станет 0.`, async () => { const out = await api(`/cash/${e.id}`, 'DELETE'); toast(out?.result === 'annulled' ? 'Ордер аннулирован' : 'Удалено'); route(); }) }, 'Удалить'),
         h('div', { style: 'flex:1' }),
         h('button', { onclick: () => dialog.close() }, 'Закрыть'),
-        h('button', { class: 'primary', onclick: () => { dialog.close(); edit(e.kind, e); } }, 'Изменить')));
+        e.annulled || e.repair_id ? null : h('button', { class: 'primary', onclick: () => { dialog.close(); edit(e.kind, e); } }, 'Изменить')));
     dialog.showModal();
   };
 
@@ -1381,7 +615,7 @@ async function renderCash() {
             h('td', {}, h('div', {}, e.number), h('div', { class: 'muted' }, fmtDate(e.entry_date))),
             h('td', {}, h('span', { class: `badge ${e.kind === 'income' ? 's-paid' : 's-cancelled'}` }, e.kind === 'income' ? 'Приход' : 'Расход')),
             h('td', { class: 'wrap' }, h('div', {}, e.category || (e.kind === 'income' ? 'Приход' : 'Расход')),
-              h('div', { class: 'muted' }, [e.counterparty, e.allocations.length ? `заявки ${e.allocations.map((a) => `№ ${a.order_id}`).join(', ')}` : '', e.description].filter(Boolean).join(' · '))),
+              h('div', { class: 'muted' }, [e.annulled ? 'АННУЛИРОВАН' : '', e.counterparty, e.description].filter(Boolean).join(' · '))),
             h('td', {}, e.responsible), h('td', {}, e.account_name),
             h('td', { class: `num strong ${e.kind === 'income' ? 'pos' : 'late'}` }, h('div', {}, `${e.kind === 'income' ? '+' : '−'}${fmt(e.amount)} ${e.currency !== 'TJS' ? e.currency : ''}`),
               e.currency !== 'TJS' ? h('div', { class: 'muted' }, `≈ ${fmt(e.amount_tjs)} ${CURRENCY}`) : null))
@@ -1416,7 +650,10 @@ async function renderCash() {
     h('div', { class: 'toolbar' }, h('div', { class: 'spacer' }),
       h('button', { class: 'primary', onclick: () => edit('income') }, '+ Приход'),
       h('button', { class: 'primary danger-solid', onclick: () => edit('expense') }, '+ Расход'),
-      h('button', { onclick: () => transferForm(accounts, null, () => route()) }, '⇄ Перемещение')),
+      me.sections.includes('accounts') ? h('button', { onclick: () => transferForm(accounts, null, () => route()) }, '⇄ Перемещение') : null,
+      me.sections.includes('reports') ? h('button', { onclick: closePeriod }, '🔒 Закрыть период') : null,
+      me.role === 'director' && meta.closed_until ? h('button', { onclick: reopenPeriod }, 'Открыть период') : null),
+    meta.closed_until ? h('div', { class: 'hint' }, `Период по ${fmtDate(meta.closed_until)} закрыт: ордера за эти даты меняет только директор.`) : null,
     tiles, methodsBox,
     h('div', { class: 'filters flexed' }, search,
       sel('kind', 'Всё', [['income', 'Только приход'], ['expense', 'Только расход'], ['transfer', 'Только перемещения']]),
@@ -1471,7 +708,7 @@ async function renderReport(kind) {
   from.addEventListener('change', () => { reportPreset = 'custom'; apply(); });
   to.addEventListener('change', () => { reportPreset = 'custom'; apply(); });
   const periodBar = kind === 'balance'
-    ? h('div', { class: 'hint' }, `Баланс на сегодня, ${fmtDate(r.balance.as_of)}. Состояние склада показывается на текущий момент.`)
+    ? h('div', { class: 'hint' }, `Баланс на сегодня, ${fmtDate(r.balance.as_of)}.`)
     : h('div', { class: 'filters flexed' }, preset, h('span', { class: 'muted' }, 'с'), from, h('span', { class: 'muted' }, 'по'), to);
 
   // строка отчёта: подпись, сумма, необязательная доля
@@ -1489,27 +726,32 @@ async function renderReport(kind) {
     body = [
       report(
         head('Доходы'),
-        line('Выручка от продаж', p.revenue, { bold: true, href: '#/sales', share: '100%', note: `${p.orders} доставленных заявок за период` }),
-        ...p.revenue_by_product.map((x) => line(x.name, x.amount, { indent: 1, share: sharer(x.amount) })),
+        line('Выручка', p.revenue, { bold: true, href: '#/repairs', share: '100%', note: `${p.repairs} завершённых заявок за период: работы и запчасти по накладной` }),
+        ...p.revenue_lines.map((x) => line(x.name, x.amount, { indent: 1, share: sharer(x.amount) })),
         head('Себестоимость'),
-        line('Себестоимость проданного', p.cogs, { neg: true, href: '#/production', share: sharer(p.cogs), note: 'количество × себестоимость единицы из производства' }),
+        line('Себестоимость проданных запчастей', p.cogs, { neg: true, share: sharer(p.cogs), note: 'закупочная цена запчастей из накладных завершённых заявок' + (p.parts_without_cost ? ` · у ${p.parts_without_cost} строк закупка не указана` : '') }),
         line('Валовая прибыль', p.gross, { bold: true, share: pct(p.gross_margin) }),
-        head('Операционные расходы (касса и амортизация)'),
-        ...(p.opex.length ? p.opex.map((x) => line(x.name, x.amount, { indent: 1, neg: true, share: sharer(x.amount), href: x.noncash ? '#/assets' : undefined, note: x.noncash ? 'неденежный расход, из реестра основных средств' : undefined })) : [line('Расходов нет', 0, { indent: 1 })]),
-        line('Всего операционных расходов', p.opex_total, { bold: true, neg: true, href: '#/cash', share: sharer(p.opex_total) }),
+        head('Операционные расходы'),
+        ...(p.opex.length ? p.opex.map((x) => line(x.name, x.amount, { indent: 1, neg: true, share: sharer(x.amount), href: x.noncash ? '#/assets' : x.payroll ? '#/employees' : '#/cash',
+          note: x.noncash ? 'неденежный расход, из реестра основных средств' : x.payroll ? 'начисленная зарплата и премии за период (даже если ещё не выплачены)' : undefined })) : [line('Расходов нет', 0, { indent: 1 })]),
+        line('Всего операционных расходов', p.opex_total, { bold: true, neg: true, share: sharer(p.opex_total) }),
         line('Операционная прибыль', p.operating, { bold: true, share: sharer(p.operating) }),
         head('Прочие доходы'),
         ...(p.other_income.length ? p.other_income.map((x) => line(x.name, x.amount, { indent: 1 })) : [line('Прочих доходов нет', 0, { indent: 1 })]),
         line('Чистая прибыль', p.net, { bold: true, share: pct(p.net_margin) })),
       h('div', { class: 'link-box' },
-        h('b', {}, 'Как это связано с другими отчётами'),
+        h('b', {}, 'Что не входит в ОПиУ'),
         h('ul', {},
-          h('li', {}, 'Чистая прибыль за всё время входит в баланс как «Нераспределённая прибыль»: ', link('#/balance', 'открыть баланс'), '.'),
-          h('li', {}, 'Деньги, которые принесла прибыль, видны в ДДС: ', link('#/cashflow', 'сверка прибыли и денежного потока'), '.'),
-          h('li', {}, 'Закупка сырья здесь не расход: она попадает в запасы на балансе и уходит в расходы через себестоимость проданного.'))),
+          h('li', {}, 'Предоплаты клиентов — это авансы, а не выручка: выручка признаётся, когда заявка завершена.'),
+          h('li', {}, 'Закупка запчастей идёт на склад (баланс) и попадает в расходы через себестоимость, когда запчасть продана по накладной.'),
+          h('li', {}, 'Вклад учредителя и выплаты учредителю (дивиденды) — это капитал, а не доход и расход.'),
+          h('li', {}, 'Покупка оборудования — основные средства; в расходы попадает амортизация.'),
+          h('li', {}, 'Чистая прибыль за всё время входит в баланс как «Нераспределённая прибыль»: ', link('#/balance', 'открыть баланс'), '.'))),
     ];
   } else if (kind === 'cashflow') {
     const c = r.cashflow; const rec = c.reconciliation;
+    // строка сверки: знак — как это влияет на деньги
+    const recLine = (plus, minus, v, opts = {}) => line(v >= 0 ? plus : minus, Math.abs(v), { indent: 1, neg: v < 0, ...opts });
     body = [
       report(
         line('Остаток денег на начало периода', c.opening, { bold: true }),
@@ -1531,10 +773,15 @@ async function renderReport(kind) {
         head('Сверка: от прибыли к деньгам'),
         line('Чистая прибыль (из ОПиУ)', rec.net_profit, { href: '#/pnl' }),
         ...(rec.noncash ? [line('Плюс: амортизация и списание ОС (деньги не уходили)', rec.noncash, { indent: 1, href: '#/assets' })] : []),
-        line('Минус: рост дебиторки (продали, но ещё не получили деньги)', rec.delta_receivable, { neg: true, indent: 1 }),
-        line('Минус: рост запасов (закупили сырья больше, чем списали в себестоимость)', rec.delta_inventory, { neg: true, indent: 1 }),
+        ...(rec.delta_advances ? [recLine('Плюс: рост авансов от клиентов (деньги получены, ремонт ещё не завершён)', 'Минус: авансы клиентов зачтены в выручку завершённых заявок', rec.delta_advances)] : []),
+        ...(rec.delta_receivable ? [recLine('Плюс: клиенты погасили долги прошлых периодов', 'Минус: рост долгов клиентов (заявка завершена, но не оплачена)', -rec.delta_receivable)] : []),
+        ...(rec.delta_inventory ? [recLine('Плюс: продано запчастей со склада больше, чем закуплено', 'Минус: закупили запчастей больше, чем продали (выросли запасы)', -rec.delta_inventory)] : []),
+        ...(rec.delta_payable ? [recLine('Плюс: зарплата начислена, но ещё не выплачена', 'Минус: выплачена зарплата, начисленная раньше', rec.delta_payable, { href: '#/employees' })] : []),
         line('Денежный поток от основной деятельности', rec.operating_cash, { bold: true }),
-        ...(rec.asset_purchases ? [line('Покупка основных средств (инвестиции)', rec.asset_purchases, { neg: true, indent: 1, href: '#/assets' }), line('Чистый денежный поток', rec.operating_cash - rec.asset_purchases, { bold: true })] : []),
+        ...(rec.asset_purchases ? [line('Минус: покупка основных средств (инвестиции)', rec.asset_purchases, { neg: true, indent: 1, href: '#/assets' })] : []),
+        ...(rec.founder_in ? [line('Плюс: вклад учредителя (капитал)', rec.founder_in, { indent: 1 })] : []),
+        ...(rec.dividends ? [line('Минус: выплаты учредителю (дивиденды)', rec.dividends, { neg: true, indent: 1 })] : []),
+        line('Чистый денежный поток', rec.operating_cash - rec.asset_purchases + rec.founder_in - rec.dividends, { bold: true }),
         h('tr', {}, h('td', { colspan: 3, class: rec.diff ? 'late' : 'pos' }, rec.diff ? `Расхождение с таблицей выше: ${fmt(rec.diff)}` : '✓ Совпадает с чистым денежным потоком выше'))))),
       h('div', { class: 'link-box' }, r.links.cash_matches === null
         ? h('span', {}, 'Остаток на конец периода сверяется с балансом, когда период заканчивается сегодня.')
@@ -1542,29 +789,34 @@ async function renderReport(kind) {
     ];
   } else {
     const b = r.balance;
-    const two = (label, rows, total, totalLabel) => h('div', { class: 'card' }, h('table', { class: 'report' }, h('tbody', {}, head(label), ...rows, line(totalLabel, total, { bold: true }))));
+    const two = (label, rows, total, totalLabel) => h('div', { class: 'card' }, h('table', { class: 'report' }, h('tbody', {}, ...rows, line(totalLabel, total, { bold: true }))));
+    const balanced = Math.abs(b.assets_total - (b.liabilities_total + b.equity_total)) < 0.01;
     body = [
       h('div', { class: 'bal-grid' },
         two('Актив', [
+          head('Актив'),
           line('Денежные средства', b.cash, { href: '#/accounts', note: b.cash_by_account.map((m) => `${m.label}: ${fmt(m.balance)} ${cur(m.currency)}`).join(' · ') }),
-          line('Дебиторская задолженность (заказчики должны)', b.receivable, { href: '#/overdue', note: 'продажи минус оплаты в кассе' }),
-          line('Сырьё на складе', b.raw_stock, { href: '#/materials' }),
-          line('Готовая продукция (выпущено, но не продано)', b.finished_stock, { href: '#/production' }),
+          line('Долги клиентов', b.receivable, { href: '#/repairs', note: 'заявки завершены, но оплачены не полностью' }),
+          line('Запчасти на складе', b.parts_stock, { note: 'закуплено запчастей минус себестоимость проданных' }),
+          ...(b.staff_advances ? [line('Авансы сотрудникам', b.staff_advances, { href: '#/employees', note: 'выдано больше, чем начислено' })] : []),
           line('Основные средства (остаточная стоимость)', b.fixed_assets, { href: '#/assets', note: `стоимость ${fmt(b.fixed_assets_cost)} − накопленная амортизация ${fmt(b.fixed_assets_dep)}` }),
         ], b.assets_total, 'Итого актив'),
-        two('Пассив и капитал', [
-          line('Авансы от заказчиков', b.advances, { note: 'оплат внесено больше, чем продаж' }),
-          ...(Math.abs(b.fx_total) > 0.005 ? [line('Курсовые разницы (накопленные)', b.fx_total, { href: '#/accounts', note: 'переоценка валютных остатков по текущему курсу' })] : []),
-          ...(Math.abs(b.raw_revaluation) > 0.005 ? [line('Переоценка сырья', b.raw_revaluation, { href: '#/materials', note: 'изменение цен на остатки сырья; в прибыль не входит' })] : []),
+        two('Пассив', [
+          head('Обязательства'),
+          line('Авансы от клиентов', b.advances, { href: '#/repairs', note: 'оплачено по заявкам, которые ещё не завершены' }),
+          line('Задолженность по зарплате', b.salary_payable, { href: '#/employees', note: 'начислено, но ещё не выплачено' }),
+          head('Капитал'),
+          line('Уставный капитал (вклады учредителя)', b.capital, { href: '#/cash' }),
           line('Нераспределённая прибыль', b.retained_earnings, { href: '#/pnl', note: 'чистая прибыль за всё время из ОПиУ' }),
-          line('Капитал и начальные вложения', b.capital, { note: 'остатки на начало учёта: что было до ввода данных в систему' }),
-        ], b.liabilities_total + b.equity_total, 'Итого пассив и капитал')),
-      h('div', { class: 'link-box' }, h('b', {}, 'Как это связано с другими отчётами'),
+          ...(b.dividends ? [line('Выплаты учредителю (дивиденды)', b.dividends, { neg: true })] : []),
+          ...(Math.abs(b.fx_total) > 0.005 ? [line('Курсовые разницы (накопленные)', b.fx_total, { href: '#/accounts', note: 'переоценка валютных остатков по текущему курсу' })] : []),
+          ...(b.opening_equity ? [line('Начальные остатки', b.opening_equity, { href: '#/accounts', note: 'остатки на счетах до начала учёта в CRM' })] : []),
+        ], b.liabilities_total + b.equity_total, 'Итого пассив')),
+      h('div', { class: 'link-box' }, h('b', { class: balanced ? 'pos' : 'late' }, balanced ? '✓ Актив равен пассиву' : '⚠ Актив не равен пассиву'),
         h('ul', {},
           h('li', {}, 'Денежные средства равны остатку денег на конец периода в ', link('#/cashflow', 'ДДС'), ', когда период заканчивается сегодня.'),
           h('li', {}, 'Нераспределённая прибыль накапливается из ', link('#/pnl', 'ОПиУ'), ': сейчас в ней ', h('b', {}, money(b.retained_earnings)), '.'),
-          h('li', {}, 'Амортизация из ', link('#/assets', 'реестра основных средств'), ' уменьшает остаточную стоимость здесь и попадает в расходы ОПиУ.'),
-          h('li', {}, 'Актив всегда равен пассиву и капиталу: то, чего нет в операциях (первоначальные остатки), показано отдельной строкой капитала.'))),
+          h('li', {}, 'Вклад учредителя — это капитал, а не прибыль. Выплаты учредителю уменьшают капитал.'))),
     ];
   }
 
@@ -1584,7 +836,7 @@ async function renderAssets() {
 
   const edit = (a) => openForm(a ? `Изменить: ${a.name}` : 'Новое основное средство', (form) => {
     const NEW = '__new__';
-    const name = h('input', { required: true, value: a?.name ?? '', placeholder: 'Например: упаковочная линия' });
+    const name = h('input', { required: true, value: a?.name ?? '', placeholder: 'Например: подъёмник, диагностический сканер' });
     const category = h('select', {}, h('option', { value: '' }, '— не выбрано —'),
       meta.categories.map((c) => h('option', { value: c, selected: a?.category === c }, c)),
       h('option', { value: NEW }, '➕ Новая категория…'));
@@ -1699,101 +951,6 @@ async function renderAssets() {
         h('li', {}, 'Амортизация за месяц попадает в расходы ', h('a', { href: '#/pnl', class: 'xlink' }, 'ОПиУ'), '. Она начисляется с 1-го числа месяца, следующего за покупкой.'),
         h('li', {}, 'Остаточная стоимость показана в ', h('a', { href: '#/balance', class: 'xlink' }, 'балансе'), ' в активе: первоначальная стоимость минус накопленная амортизация.'),
         h('li', {}, 'Покупку оплачивайте в ', h('a', { href: '#/cash', class: 'xlink' }, 'кассе'), ' со статьёй «Покупка основных средств»: она попадёт в ДДС как инвестиция и не уменьшит прибыль сразу.'))));
-  draw();
-}
-
-/* ---------- Склад готовой продукции ---------- */
-const stockFilter = { q: '', only: '' };
-
-async function renderStock() {
-  const rows0 = await api('/stock');
-  const sum = (list, f) => list.reduce((t, x) => t + f(x), 0);
-  const level = (r) => (r.on_hand < -1e-9 ? 'neg' : r.available <= 0 ? 'out' : '');
-
-  const adjust = (r, after) => openForm(`Пересчёт остатка: ${r.name}`, (form) => {
-    const actual = h('input', { type: 'number', step: 'any', required: true, placeholder: `По учёту сейчас: ${fmt(r.on_hand, 3)}` });
-    const reason = h('input', { required: true, placeholder: 'Например: инвентаризация, брак, нашли на полке' });
-    const date = h('input', { type: 'date', required: true, value: today() });
-    const who = h('input', { placeholder: 'Кто пересчитал' });
-    const diff = h('div', { class: 'hint' });
-    actual.addEventListener('input', () => {
-      const d = (Number(actual.value) || 0) - r.on_hand;
-      diff.textContent = actual.value === '' ? '' : Math.abs(d) < 1e-9 ? 'Совпадает с учётом' : `Разница: ${d > 0 ? '+' : '−'}${fmt(Math.abs(d), 3)}. ${d > 0 ? 'Излишек' : 'Недостача'} запишется в журнал.`;
-    });
-    form.append(
-      h('div', { class: 'hint' }, `В наличии по учёту: ${fmt(r.on_hand, 3)} (выпущено ${fmt(r.produced, 3)}, отгружено ${fmt(r.shipped, 3)}, корректировки ${fmt(r.adjusted, 3)})`),
-      field('Фактический остаток (посчитали на складе)', actual), diff,
-      field('Причина', reason), h('div', { class: 'row two' }, field('Дата', date), field('Кто пересчитал', who)));
-    return () => ({ product_id: r.id, actual_quantity: actual.value, reason: reason.value, entry_date: date.value, responsible: who.value });
-  }, async (data) => { await api('/stock/adjustments', 'POST', data); toast('Остаток скорректирован'); after(); }, 'Записать');
-
-  const show = async (row) => {
-    const r = await api(`/stock/${row.id}`);
-    const kv = (label, value) => [h('div', { class: 'k' }, label), h('div', { class: 'v' }, value)];
-    const kinds = { production: 'Выпуск', adjustment: 'Корректировка', shipment: 'Отгрузка' };
-    dialog.replaceChildren(
-      h('h2', {}, r.name),
-      h('div', { class: 'card-grid' },
-        ...kv('В наличии на складе', h('b', { class: level(r) === 'neg' ? 'late' : '' }, `${fmt(r.on_hand, 3)} ед.`)),
-        ...kv('Зарезервировано под заявки', `${fmt(r.reserved, 3)} ед.`),
-        ...kv('Доступно для новых заявок', h('b', { class: r.available <= 0 ? 'late' : 'pos' }, `${fmt(r.available, 3)} ед.`)),
-        ...kv('Себестоимость единицы', money(r.unit_cost)), ...kv('Стоимость остатка', money(r.value))),
-      r.on_hand < -1e-9 ? h('div', { class: 'error' }, 'Отгружено больше, чем выпущено. Проверьте выпуски или сделайте пересчёт остатка.') : null,
-      r.reserved_orders.length ? h('div', {}, h('label', { style: 'margin-top:14px' }, 'Ждут отгрузки (резерв)'),
-        h('div', { class: 'card' }, h('table', {}, h('tbody', {}, r.reserved_orders.map((o) => h('tr', {}, h('td', {}, `№ ${o.id}`), h('td', {}, o.customer), h('td', {}, statusBadge(o.status)), h('td', { class: 'num' }, fmt(o.quantity, 3)))))))) : null,
-      h('label', { style: 'margin-top:14px' }, 'Журнал движения'),
-      r.moves.length ? h('div', { class: 'card', style: 'max-height:300px;overflow:auto' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'Дата'), h('th', {}, 'Что'), h('th', { class: 'num' }, '+/−'), h('th', { class: 'num' }, 'Остаток'), h('th', {}, ''))),
-        h('tbody', {}, [...r.moves].reverse().map((m) => h('tr', {},
-          h('td', {}, fmtDate(m.date)), h('td', { class: 'wrap' }, h('div', {}, kinds[m.kind]), h('div', { class: 'muted' }, m.text)),
-          h('td', { class: `num ${m.quantity < 0 ? 'late' : 'pos'}` }, `${m.quantity > 0 ? '+' : '−'}${fmt(Math.abs(m.quantity), 3)}`),
-          h('td', { class: 'num strong' }, fmt(m.balance, 3)),
-          h('td', {}, m.kind === 'adjustment' ? h('button', { class: 'link danger', title: 'Удалить корректировку', onclick: () => confirmDialog('Удалить эту корректировку?', async () => { await api(`/stock/adjustments/${m.id}`, 'DELETE'); route(); }) }, '✕') : null)))))) : h('div', { class: 'hint' }, 'Движений пока нет'),
-      h('div', { class: 'dialog-actions' },
-        h('div', { style: 'flex:1' }),
-        h('button', { onclick: () => dialog.close() }, 'Закрыть'),
-        h('button', { class: 'primary', onclick: () => { dialog.close(); adjust(r, () => { route(); setTimeout(() => show(r), 0); }); } }, 'Пересчитать остаток')));
-    dialog.classList.add('wide');
-    if (!dialog.open) dialog.showModal();
-  };
-
-  const tiles = h('div', { class: 'tiles' });
-  const tableBox = h('div', { class: 'card' });
-  const draw = () => {
-    const q = stockFilter.q.trim().toLowerCase();
-    const rows = rows0.filter((r) => (!q || r.name.toLowerCase().includes(q))
-      && (!stockFilter.only || (stockFilter.only === 'low' ? level(r) !== '' : r.reserved > 0)));
-    tiles.replaceChildren(
-      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, 'В наличии, всего'), h('div', { class: 'tile-value' }, `${fmt(sum(rows0, (r) => Math.max(0, r.on_hand)), 0)} ед.`), h('div', { class: 'tile-sub' }, `${rows0.length} продуктов`)),
-      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, 'Зарезервировано'), h('div', { class: 'tile-value' }, `${fmt(sum(rows0, (r) => r.reserved), 0)} ед.`), h('div', { class: 'tile-sub' }, 'под заявки на складе')),
-      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, 'Стоимость остатка'), h('div', { class: 'tile-value' }, money(sum(rows0, (r) => r.value))), h('div', { class: 'tile-sub' }, 'по себестоимости; идёт в баланс')),
-      h('div', { class: `tile${rows0.some((r) => level(r)) ? ' warn' : ''}` }, h('div', { class: 'tile-label' }, 'Заканчивается или нет'), h('div', { class: 'tile-value' }, String(rows0.filter((r) => level(r)).length)), h('div', { class: 'tile-sub' }, 'доступно ≤ 0')));
-    tableBox.replaceChildren(rows.length
-      ? h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, 'Продукт'), h('th', { class: 'num' }, 'Выпущено'), h('th', { class: 'num' }, 'Отгружено'), h('th', { class: 'num' }, 'Корректировки'),
-          h('th', { class: 'num' }, 'В наличии'), h('th', { class: 'num' }, 'Резерв'), h('th', { class: 'num' }, 'Доступно'), h('th', { class: 'num' }, 'Стоимость'))),
-        h('tbody', {}, rows.map((r) => h('tr', { class: 'clickable', onclick: () => show(r) },
-          h('td', { class: 'wrap' }, h('div', {}, r.name)),
-          h('td', { class: 'num' }, fmt(r.produced, 3)), h('td', { class: 'num' }, fmt(r.shipped, 3)), h('td', { class: 'num' }, r.adjusted ? `${r.adjusted > 0 ? '+' : ''}${fmt(r.adjusted, 3)}` : '—'),
-          h('td', { class: `num strong ${level(r) === 'neg' ? 'late' : ''}` }, fmt(r.on_hand, 3)),
-          h('td', { class: 'num' }, r.reserved ? fmt(r.reserved, 3) : '—'),
-          h('td', { class: `num strong ${r.available <= 0 ? 'late' : 'pos'}` }, fmt(r.available, 3)),
-          h('td', { class: 'num' }, fmt(r.value))))))
-      : h('div', { class: 'empty' }, rows0.length ? 'По вашему запросу ничего не найдено.' : 'Продуктов пока нет. Добавьте продукт в разделе «Продукты» и запишите выпуск.'));
-  };
-  const search = h('input', { type: 'search', placeholder: 'Поиск по продукту', value: stockFilter.q });
-  search.addEventListener('input', () => { stockFilter.q = search.value; draw(); });
-  const only = h('select', {}, [['', 'Все продукты'], ['low', 'Заканчиваются или нет в наличии'], ['reserved', 'Есть резерв под заявки']].map(([v, l]) => h('option', { value: v, selected: stockFilter.only === v }, l)));
-  only.addEventListener('change', () => { stockFilter.only = only.value; draw(); });
-  view.replaceChildren(
-    h('h1', {}, 'Готовая продукция'),
-    h('p', { class: 'sub-title' }, 'Сколько продукции на складе. Прибавляется выпуском, уходит со склада, когда заявка доставлена. Пока заявка новая или на складе, товар в резерве.'),
-    tiles, h('div', { class: 'filters flexed' }, search, only), tableBox,
-    h('div', { class: 'link-box' }, h('b', {}, 'Как это работает'),
-      h('ul', {},
-        h('li', {}, 'В наличии = выпущено + корректировки − отгружено (доставлено).'),
-        h('li', {}, 'Доступно = в наличии − резерв (заявки «Новая», «На складе», «Готова к отправке»).'),
-        h('li', {}, 'Если пересчитали товар и нашли разницу, откройте продукт и нажмите «Пересчитать остаток»: разница попадёт в журнал, остаток исправится.'))));
   draw();
 }
 
@@ -2090,14 +1247,6 @@ async function renderAccounts() {
 
 /* ---------- Роутинг ---------- */
 const pages = {
-  dashboard: renderDashboard,
-  materials: renderMaterials,
-  products: renderProducts,
-  production: renderProduction,
-  stock: renderStock,
-  sales: renderSales,
-  customers: renderCustomers,
-  overdue: renderOverdue,
   employees: renderEmployees,
   cash: renderCash,
   accounts: renderAccounts,
@@ -2108,8 +1257,7 @@ const pages = {
 };
 
 /* ---------- Скачать таблицы страницы в Excel (CSV) ---------- */
-const EXPORT_NAMES = { materials: 'syrye', products: 'produkty', production: 'proizvodstvo', stock: 'gotovaya_produktsiya', sales: 'zayavki', customers: 'zakazchiki',
-  overdue: 'prosrochki', cash: 'kassa', accounts: 'banki_i_scheta', assets: 'osnovnye_sredstva', pnl: 'opiu', cashflow: 'dds', balance: 'balans', employees: 'sotrudniki' };
+const EXPORT_NAMES = { repairs: 'zayavki', clients: 'klienty', cash: 'kassa', accounts: 'banki_i_scheta', assets: 'osnovnye_sredstva', pnl: 'opiu', cashflow: 'dds', balance: 'balans', employees: 'sotrudniki' };
 
 // Выгружается ровно то, что на экране: с учётом фильтров, поиска и выбранного периода.
 function exportPage(name) {
@@ -2179,19 +1327,33 @@ const svc = initService({ h, api, toast, openForm, field, confirmDialog, money, 
 Object.assign(pages, svc.pages);
 let me = null;
 // Какой раздел нужен для каждой страницы. Главный админ видит всё, остальным — что он отметил (сервер проверяет сам).
-const PAGE_SEC = { dashboard: 'dashboard', repairs: 'repairs', clients: 'clients', sms: 'sms', master: 'master', topay: 'topay', cash: 'cash', accounts: 'cash',
+const PAGE_SEC = { dashboard: 'dashboard', repairs: ['repairs', 'repairs_view'], clients: 'clients', sms: 'sms', master: 'master', topay: 'topay', cash: 'cash', accounts: 'accounts',
   pnl: 'reports', cashflow: 'reports', balance: 'reports', assets: 'reports', employees: 'staff', masters: 'staff', users: 'access', settings: 'access' };
 const has = (k) => me.sections.includes(k);
-const allowed = (name) => (name === 'master' ? has('master') && me.role !== 'director' : has(PAGE_SEC[name]));
+const allowed = (name) => [PAGE_SEC[name]].flat().some(has);
 const HOME = () => ['dashboard', 'repairs', 'topay', 'master', 'clients', 'sms', 'cash', 'pnl', 'employees', 'users'].find((p) => allowed(p)) ?? 'repairs';
 
-async function route() {
+// Переход между разделами: сразу показываем «Загрузка…» и открываем страницу сверху.
+// Тихое обновление (раз в 20 секунд) идёт без заглушки и без прокрутки.
+let routeSeq = 0;
+let shown = null;
+async function route({ quiet = null } = {}) {
   const raw = location.hash.replace('#/', '') || HOME();
   const name = pages[raw] && allowed(raw) ? raw : HOME();
+  if (quiet === null) quiet = name === shown; // после сохранения на той же странице — без заглушки
+  shown = name;
   const page = pages[name];
+  const seq = ++routeSeq;
   document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === name));
   document.querySelector(`nav a.active`)?.closest('.sect')?.classList.add('open'); // раздел с открытой страницей раскрыт
-  try { await page(); addExportButton(name); } catch (e) { view.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, e.message))); }
+  const y = window.scrollY;
+  if (!quiet) { view.replaceChildren(h('div', { class: 'page-loading' }, h('span', { class: 'spinner' }), 'Загрузка…')); window.scrollTo(0, 0); }
+  try {
+    await page();
+    if (seq !== routeSeq) return;
+    addExportButton(name);
+    if (quiet) window.scrollTo(0, y);
+  } catch (e) { if (seq === routeSeq) view.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, e.message))); }
 }
 
 document.querySelectorAll('nav .group').forEach((g) => g.addEventListener('click', () => g.parentElement.classList.toggle('open')));
@@ -2202,7 +1364,7 @@ async function boot(user) {
   svc.setUser(user);
   document.body.classList.remove('login-mode');
   // Только мастер (без других разделов) работает в простом режиме: крупные кнопки, без меню.
-  document.body.dataset.role = me.sections.length === 1 && has('master') ? 'master' : 'office';
+  document.body.dataset.role = me.role === 'master' ? 'master' : 'office';
   document.querySelectorAll('nav a[data-route]').forEach((a) => { a.hidden = !allowed(a.dataset.route); });
   document.querySelectorAll('nav .sect').forEach((s) => { s.hidden = ![...s.querySelectorAll('a[data-route]')].some((a) => !a.hidden); });
   document.body.classList.remove('booting');
@@ -2213,11 +1375,11 @@ async function boot(user) {
   $('#brand-name').textContent = meta.company_name;
   if (has('cash') || has('topay')) cashMeta = await api('/cash/meta');
   if (has('staff')) hrKinds = await api('/hr/kinds');
-  if (me.role === 'director') { units = await api('/units'); orderStatuses = await api('/orders/statuses'); drawDemo(); }
-  window.addEventListener('hashchange', () => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); route(); });
+  if (me.role === 'director') drawDemo();
+  window.addEventListener('hashchange', () => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); route({ quiet: false }); });
   await route();
   // Уведомления: раз в 20 секунд проверяем, не появилось ли новых задач; экран мастера и кассы обновляется сам.
-  const refresh = () => { const cur = location.hash.replace('#/', '') || HOME(); if (['master', 'topay', 'repairs'].includes(cur) && !dialog.open) route(); };
+  const refresh = () => { const cur = location.hash.replace('#/', '') || HOME(); if (['master', 'topay', 'repairs', 'dashboard'].includes(cur) && !dialog.open) route({ quiet: true }); };
   svc.pollTasks();
   setInterval(() => svc.pollTasks(refresh), 20000);
 }

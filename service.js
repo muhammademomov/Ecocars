@@ -1,4 +1,4 @@
-import { REPAIR_STATUSES, STATUS_OWNER, PAY_STATUSES, ROLES, SECTIONS, ROLE_SECTIONS } from './db.js';
+import { REPAIR_STATUSES, STATUS_OWNER, PAY_STATUSES, ROLES, SECTIONS, ROLE_SECTIONS, CAT, needsOffice, MASTER_REQUIRED, REFUSABLE, FINAL_STATUSES } from './db.js';
 import { hashPassword, checkPassword, createSession, sessionCookie, publicUser, loginAllowed, loginFailed, loginOk, sectionsOf, can } from './auth.js';
 
 // Какой раздел нужен для запроса (см. SECTIONS в db.js). 'any' — любому, кто вошёл.
@@ -6,11 +6,14 @@ const ALL = 'any';
 const OFFICE = ['repairs'];
 const MONEY = ['topay'];
 const ACCESS = ['access'];
-const FINAL = ['closed', 'issued', 'refused'];
+const FINAL = FINAL_STATUSES;
+const VIEW = ['repairs', 'repairs_view'];
 
 export const DEFAULT_SETTINGS = {
   company_name: 'EcoCars',
-  company_details: 'г. Душанбе\nИНН: \nТел.: ',
+  company_details: 'г. Душанбе',
+  company_inn: '',
+  company_phone: '',
   prepay_percent: 50,
   warranty: '30 дней на работы, на запчасти по гарантии производителя',
   sms_mode: 'off',
@@ -38,14 +41,23 @@ export const DEFAULT_SETTINGS = {
 5. Гарантия: {гарантия}.
 6. Заказчик подтверждает, что ознакомился с условиями и согласен с ними.
 
-Исполнитель: {компания}, {администратор}
+Исполнитель: {компания}, ИНН {инн}, тел. {тел_компании}, {администратор}
 Заказчик: {клиент}`,
 };
 
+// Телефон клиента: только Таджикистан, +992 и 9 цифр. Хранится как «+992 XX XXX XX XX».
+export function formatPhone(v) {
+  let d = String(v ?? '').replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('992')) d = d.slice(3);
+  if (d.length !== 9) return null;
+  return `+992 ${d.slice(0, 2)} ${d.slice(2, 5)} ${d.slice(5, 7)} ${d.slice(7)}`;
+}
+
 export function serviceRoutes(c) {
-  const { db, tx, HttpError, Reply, str, num, date, todayStr, cents, insertCash, cashFields } = c;
+  const { db, tx, HttpError, Reply, str, num, date, todayStr, cents, insertCash, cashFields, ensureFunds } = c;
   const now = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
   const text = (v, max = 2000) => String(v ?? '').trim().slice(0, max);
+  const money2 = (x) => Number(x).toLocaleString('ru-RU', { maximumFractionDigits: 2 });
 
   // ---------- Настройки ----------
   const settings = () => {
@@ -53,6 +65,11 @@ export function serviceRoutes(c) {
     const saved = row ? JSON.parse(row.value) : {};
     return { ...DEFAULT_SETTINGS, ...saved, sms_templates: { ...DEFAULT_SETTINGS.sms_templates, ...(saved.sms_templates ?? {}) } };
   };
+  // Каких реквизитов не хватает для договора и документов
+  const missingRequisites = (s = settings()) => [
+    ...(!/^\d{9,12}$/.test(s.company_inn ?? '') ? ['ИНН'] : []),
+    ...(!formatPhone(s.company_phone) ? ['телефон'] : []),
+  ];
 
   // ---------- Пользователи ----------
   const userFields = (body, existing) => {
@@ -62,38 +79,49 @@ export function serviceRoutes(c) {
     if (!/^[a-z0-9_.-]{3,30}$/.test(login)) throw new HttpError(400, 'Логин: 3–30 латинских букв или цифр');
     const password = String(body.password ?? '');
     if ((!existing || password) && password.length < 4) throw new HttpError(400, 'Пароль: не короче 4 символов');
-    let sections = existing?.sections ?? null;
-    if (body.sections !== undefined) {
-      if (!Array.isArray(body.sections)) throw new HttpError(400, 'Разделы указаны неверно');
-      sections = JSON.stringify([...new Set(body.sections.filter((k) => SECTIONS[k]))]);
-    }
-    if (role === 'director') sections = null; // главному админу открыто всё
-    else if (sections && !JSON.parse(sections).length) throw new HttpError(400, 'Отметьте хотя бы один раздел');
-    // логин мастера связан с сотрудником: так CRM знает, какие машины его
     let employee_id = existing?.employee_id ?? null;
     if (body.employee_id !== undefined) {
       employee_id = body.employee_id ? Number(body.employee_id) : null;
       if (employee_id && !db.prepare('SELECT 1 FROM employees WHERE id = ?').get(employee_id)) throw new HttpError(400, 'Сотрудник не найден');
     }
-    return { login, full_name: str(body.full_name ?? existing?.full_name, 'Имя'), role, phone: text(body.phone ?? existing?.phone, 30), password, sections, employee_id };
+    if (role === 'master' && !employee_id) throw new HttpError(400, 'Логин мастера создаётся в карточке сотрудника');
+    return { login, full_name: str(body.full_name ?? existing?.full_name, 'Имя'), role, phone: text(body.phone ?? existing?.phone, 30), password, employee_id };
   };
   const loginReply = (req, user) => new Reply(200, { user: publicUser(user) }, { 'Set-Cookie': sessionCookie(req, createSession(db, user.id)) });
 
   // ---------- Клиенты и машины ----------
   const fullName = (cl) => [cl.last_name, cl.first_name, cl.middle_name].filter(Boolean).join(' ');
   const carTitle = (car) => [car.brand, car.model, car.year].filter(Boolean).join(' ');
-  const clientFields = (b) => ({
-    last_name: str(b.last_name, 'Фамилия'), first_name: str(b.first_name, 'Имя'), middle_name: text(b.middle_name, 60),
-    birth_date: date(b.birth_date, 'Дата рождения', { optional: true }),
-    phone: str(b.phone, 'Телефон').slice(0, 30), passport: text(b.passport, 40), passport_issued: text(b.passport_issued, 200),
-    address: text(b.address, 200), note: text(b.note, 1000),
-  });
+  const clientFields = (b) => {
+    const phone = formatPhone(str(b.phone, 'Телефон'));
+    if (!phone) throw new HttpError(400, 'Телефон: +992 и 9 цифр, например +992 93 123 45 67');
+    return {
+      last_name: str(b.last_name, 'Фамилия'), first_name: str(b.first_name, 'Имя'), middle_name: text(b.middle_name, 60),
+      birth_date: date(b.birth_date, 'Дата рождения', { optional: true }),
+      phone, passport: text(b.passport, 40), passport_issued: text(b.passport_issued, 200),
+      address: text(b.address, 200), note: text(b.note, 1000),
+    };
+  };
   const carFields = (b) => {
-    const vin = text(b.vin, 17).toUpperCase().replace(/\s/g, '');
+    const vin = text(b.vin, 20).toUpperCase().replace(/\s/g, '');
     if (vin && !/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)) throw new HttpError(400, 'VIN-код: 17 латинских букв и цифр (без I, O, Q)');
     const year = b.year === '' || b.year == null ? null : Number(b.year);
     if (year !== null && !(Number.isInteger(year) && year >= 1980 && year <= 2100)) throw new HttpError(400, 'Год выпуска указан неверно');
     return { brand: str(b.brand, 'Марка'), model: text(b.model, 60), year, vin, plate: text(b.plate, 20).toUpperCase(), tech_passport: text(b.tech_passport, 40), color: text(b.color, 30) };
+  };
+  const plateKey = (p) => String(p ?? '').toUpperCase().replace(/[\s-]/g, '');
+  // Похожие клиенты: тот же телефон, VIN или госномер. Молча дубль не создаём — предлагаем выбрать найденного.
+  const findDuplicates = (phone, car, exceptId = null) => {
+    const found = new Map();
+    const add = (id, why) => { if (id === exceptId) return; const x = found.get(id) ?? { id, why: [] }; if (!x.why.includes(why)) x.why.push(why); found.set(id, x); };
+    if (phone) for (const r of db.prepare('SELECT id FROM clients WHERE phone = ?').all(phone)) add(r.id, 'телефон');
+    if (car?.vin) for (const r of db.prepare('SELECT client_id FROM cars WHERE vin = ?').all(car.vin)) add(r.client_id, 'VIN');
+    if (car?.plate) for (const r of db.prepare('SELECT client_id, plate FROM cars').all()) if (plateKey(r.plate) && plateKey(r.plate) === plateKey(car.plate)) add(r.client_id, 'госномер');
+    return [...found.values()].map((x) => { const cl = clientView(getClient(x.id)); return { id: cl.id, full_name: cl.full_name, phone: cl.phone, why: x.why, cars: cl.cars.map((k) => ({ id: k.id, title: k.title, plate: k.plate, vin: k.vin })) }; });
+  };
+  const rejectDuplicates = (matches) => {
+    if (!matches.length) return;
+    throw new HttpError(409, `Такой клиент уже есть: ${matches.map((m) => `${m.full_name} (совпадает ${m.why.join(', ')})`).join('; ')}. Выберите его или подтвердите, что это другой человек`, 'duplicate', { matches });
   };
   const insertClient = (f) => Number(db.prepare(`INSERT INTO clients (last_name, first_name, middle_name, birth_date, phone, passport, passport_issued, address, note)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(f.last_name, f.first_name, f.middle_name, f.birth_date, f.phone, f.passport, f.passport_issued, f.address, f.note).lastInsertRowid);
@@ -111,7 +139,8 @@ export function serviceRoutes(c) {
   // ---------- Заявки ----------
   const getRepair = (id) => db.prepare('SELECT * FROM repairs WHERE id = ?').get(id) ?? (() => { throw new HttpError(404, 'Заявка не найдена'); })();
   const items = (id) => db.prepare('SELECT * FROM repair_items WHERE repair_id = ? ORDER BY id').all(id).map((i) => ({ ...i, sum: cents(i.quantity * i.price) }));
-  const paidOf = (id) => db.prepare("SELECT COALESCE(SUM(amount_tjs), 0) AS s FROM cash_entries WHERE repair_id = ? AND kind = 'income'").get(id).s;
+  // оплачено по заявке: приходы минус возвраты клиенту
+  const paidOf = (id) => db.prepare("SELECT COALESCE(SUM(CASE WHEN kind = 'income' THEN amount_tjs WHEN category = ? THEN -amount_tjs ELSE 0 END), 0) AS s FROM cash_entries WHERE repair_id = ?").get(CAT.refund, id).s;
   const money = (r) => {
     const list = items(r.id);
     const total = cents(list.filter((i) => i.stage !== 'parts_pending').reduce((t, i) => t + i.sum, 0));
@@ -120,62 +149,75 @@ export function serviceRoutes(c) {
     const due = PAY_STATUSES[r.status] ? Math.max(0, cents(r.pay_target - paid)) : 0;
     return { items: list, total, pending_total: pending, paid, due, balance: cents(total - paid) };
   };
-  // Мастера — сотрудники из «Сотрудники и зарплата», у которых в должности есть слово «мастер».
-  const masters = () => db.prepare('SELECT id, full_name, position FROM employees WHERE dismissed_at IS NULL ORDER BY full_name').all()
-    .filter((e) => /мастер/i.test(e.position)).map((e) => ({ id: e.id, full_name: e.full_name, position: e.position }));
+  // Мастера — сотрудники с логином «Мастер» или со словом «мастер» в должности.
+  const masters = () => db.prepare('SELECT id, full_name, position FROM employees WHERE dismissed_at IS NULL OR dismissed_at > ? ORDER BY full_name').all(todayStr())
+    .filter((e) => /мастер/i.test(e.position) || db.prepare("SELECT 1 FROM users WHERE employee_id = ? AND role = 'master' AND active = 1").get(e.id))
+    .map((e) => ({ id: e.id, full_name: e.full_name, position: e.position }));
   const isMaster = (id) => masters().some((m) => m.id === Number(id));
   const masterName = (id) => (id ? db.prepare('SELECT full_name FROM employees WHERE id = ?').get(id)?.full_name ?? '' : '');
+  const hoursIn = (r) => (Date.now() - Date.parse(`${r.status_at.replace(' ', 'T')}Z`)) / 3600000;
+  const flags = (r) => ({ needs_action: needsOffice(r.status), late: !FINAL.includes(r.status) && hoursIn(r) > 3 });
+  const comments = (id) => db.prepare('SELECT id, user_name, text, at FROM repair_comments WHERE repair_id = ? ORDER BY id').all(id);
+  const contractOf = (id) => db.prepare('SELECT number, signed_at, signed_by_user FROM contracts WHERE repair_id = ?').get(id) ?? null;
   const fullView = (r) => {
     const cl = db.prepare('SELECT * FROM clients WHERE id = ?').get(r.client_id);
     const car = db.prepare('SELECT * FROM cars WHERE id = ?').get(r.car_id);
     return {
-      ...r, ...money(r), status_label: REPAIR_STATUSES[r.status], owner: STATUS_OWNER[r.status], master_name: masterName(r.master_id),
+      ...r, ...money(r), ...flags(r), status_label: REPAIR_STATUSES[r.status], owner: STATUS_OWNER[r.status], master_name: masterName(r.master_id),
       client: { ...cl, full_name: fullName(cl) }, car: { ...car, title: carTitle(car) },
       log: db.prepare('SELECT * FROM repair_log WHERE repair_id = ? ORDER BY id').all(r.id),
-      payments: db.prepare("SELECT id, number, entry_date, amount, amount_tjs, category, responsible FROM cash_entries WHERE repair_id = ? AND kind = 'income' ORDER BY id").all(r.id),
+      payments: db.prepare("SELECT id, kind, number, entry_date, amount, amount_tjs, category, responsible FROM cash_entries WHERE repair_id = ? ORDER BY id").all(r.id),
       sms: db.prepare('SELECT * FROM sms_log WHERE repair_id = ? ORDER BY id DESC').all(r.id),
-      contract: db.prepare('SELECT number, signed_at, signed_by_user FROM contracts WHERE repair_id = ?').get(r.id) ?? null,
+      contract: contractOf(r.id), comments: comments(r.id), refusable: REFUSABLE.includes(r.status),
     };
   };
-  // Мастер не видит клиента: ни имени, ни телефона, ни паспорта, ни денег клиента. Только машину и работу.
+  // Мастер не видит клиента: ни имени, ни телефона, ни паспорта, ни денег клиента. Только машину, работу и комментарии.
   const masterView = (r) => {
     const car = db.prepare('SELECT brand, model, year, vin, plate, color FROM cars WHERE id = ?').get(r.car_id);
     return {
-      id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], status_at: r.status_at, complaint: r.complaint, mileage: r.mileage,
-      diagnosis: r.diagnosis, master_note: r.master_note, car: { ...car, title: carTitle(car) }, items: items(r.id),
+      id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], status_at: r.status_at, complaint: r.complaint, mileage: r.mileage, parts_mode: r.parts_mode,
+      diagnosis: r.diagnosis, master_note: r.master_note, master_id: r.master_id, master_name: masterName(r.master_id), car: { ...car, title: carTitle(car) },
+      items: items(r.id).map(({ cost, ...i }) => i), comments: comments(r.id), ...flags(r),
     };
   };
-  // Кассир видит, кто и сколько должен заплатить, без паспортных данных.
+  // Касса видит, кто и сколько должен заплатить, без паспортных данных.
   const cashierView = (r) => {
     const cl = db.prepare('SELECT last_name, first_name, middle_name, phone FROM clients WHERE id = ?').get(r.client_id);
     const car = db.prepare('SELECT brand, model, year, plate FROM cars WHERE id = ?').get(r.car_id);
     const m = money(r);
     return { id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], status_at: r.status_at, client_name: fullName(cl), phone: cl.phone,
-      car: { ...car, title: carTitle(car) }, total: m.total, paid: m.paid, due: m.due, items: m.items, category: PAY_STATUSES[r.status] ?? '' };
+      car: { ...car, title: carTitle(car) }, total: m.total, paid: m.paid, due: m.due, items: m.items, category: PAY_STATUSES[r.status] ?? '', contract: contractOf(r.id) };
   };
   const listView = (r) => {
-    const cl = db.prepare('SELECT last_name, first_name, middle_name, phone FROM clients WHERE id = ?').get(r.client_id);
+    const cl = db.prepare('SELECT last_name, first_name, middle_name, phone, passport FROM clients WHERE id = ?').get(r.client_id);
     const car = db.prepare('SELECT brand, model, year, plate, vin FROM cars WHERE id = ?').get(r.car_id);
     const m = money(r);
     return { id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], owner: STATUS_OWNER[r.status], status_at: r.status_at, created_at: r.created_at,
       closed_at: r.closed_at, client_id: r.client_id, client_name: fullName(cl), phone: cl.phone, car: { ...car, title: carTitle(car) }, master_id: r.master_id,
-      master_name: masterName(r.master_id), complaint: r.complaint, total: m.total, paid: m.paid, due: m.due, balance: m.balance, pending_total: m.pending_total };
+      master_name: masterName(r.master_id), complaint: r.complaint, total: m.total, paid: m.paid, due: m.due, balance: m.balance, pending_total: m.pending_total, ...flags(r) };
   };
 
+  const log = (r, to, me, note) => db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_id, user_name, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(r.id, r.status, to, me?.id ?? null, me?.full_name ?? 'Система', note, now());
   const setStatus = (r, to, me, note = '', extra = {}) => {
+    const master = extra.master_id !== undefined ? extra.master_id : r.master_id;
+    if (MASTER_REQUIRED.includes(to) && !master) throw new HttpError(400, `В статусе «${REPAIR_STATUSES[to]}» у заявки должен быть мастер: выберите мастера`, 'master');
     const sets = { status: to, status_at: now(), ...extra };
     if (['closed', 'refused'].includes(to)) sets.closed_at = todayStr();
+    else if (to !== 'issued') sets.closed_at = null;
     const cols = Object.keys(sets);
     db.prepare(`UPDATE repairs SET ${cols.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...cols.map((k) => sets[k]), r.id);
-    db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_id, user_name, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(r.id, r.status, to, me?.id ?? null, me?.full_name ?? 'Система', note, now());
+    log(r, to, me, note);
     return getRepair(r.id);
   };
   const need = (r, statuses, what) => {
     if (!statuses.includes(r.status)) throw new HttpError(409, `${what}: заявка сейчас в статусе «${REPAIR_STATUSES[r.status]}»`);
   };
-  // Что сотрудник видит в заявке: всё (ведёт заявки), только оплату (касса) или только машину (мастер).
-  const level = (me) => (can(me, 'repairs') || can(me, 'clients') ? 'full' : can(me, 'topay') ? 'pay' : can(me, 'master') ? 'master' : null);
+  const needContract = (r) => {
+    if (!contractOf(r.id)) throw new HttpError(409, 'Сначала подпишите договор с клиентом', 'contract');
+  };
+  // Что сотрудник видит в заявке: всё (ведёт заявки или смотрит как бухгалтер), только оплату или только машину (мастер).
+  const level = (me) => (can(me, 'repairs') || can(me, 'clients') || can(me, 'repairs_view') ? 'full' : can(me, 'topay') ? 'pay' : can(me, 'master') ? 'master' : null);
   const ownRepair = (r, me) => {
     if (level(me) === 'master' && r.master_id !== me.employee_id) throw new HttpError(403, 'Это не ваша машина');
   };
@@ -183,29 +225,36 @@ export function serviceRoutes(c) {
     if (!Array.isArray(list)) throw new HttpError(400, 'Список работ указан неверно');
     const out = list.filter((i) => String(i?.name ?? '').trim()).map((i) => {
       const kind = kinds.includes(i.kind) ? i.kind : kinds[0];
-      return { kind, name: text(i.name, 200), quantity: num(i.quantity ?? 1, 'Количество', { positive: true }), price: num(i.price, `Цена «${text(i.name, 40)}»`) };
+      return { kind, name: text(i.name, 200), quantity: qty(i.quantity, i.name), price: num(i.price, `Цена «${text(i.name, 40)}»`), cost: kind === 'part' ? num(i.cost ?? 0, `Закупка «${text(i.name, 40)}»`) : 0 };
     });
     if (required && !out.length) throw new HttpError(400, 'Добавьте хотя бы одну строку: работу или запчасть');
     if (out.length > 100) throw new HttpError(400, 'Слишком много строк');
     return out;
   };
-  const addItems = (repairId, list, stage) => {
-    const ins = db.prepare('INSERT INTO repair_items (repair_id, kind, name, quantity, price, stage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    for (const i of list) ins.run(repairId, i.kind, i.name, i.quantity, i.price, stage, now());
+  const qty = (v, name) => {
+    if (v === '' || v == null) return 1; // количество не указано — одна штука
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 1) throw new HttpError(400, `Количество «${text(name, 40)}» не меньше 1`);
+    return n;
+  };
+  const addItems = (repairId, list, stage, batch = null) => {
+    const ins = db.prepare('INSERT INTO repair_items (repair_id, kind, name, quantity, price, cost, stage, batch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const i of list) ins.run(repairId, i.kind, i.name, i.quantity, i.price, i.cost ?? 0, stage, batch, now());
   };
   const viewFor = (r, me) => {
     const l = level(me);
     if (!l) throw new HttpError(403, 'Нет доступа к заявкам');
     return l === 'master' ? masterView(r) : l === 'pay' ? cashierView(r) : fullView(r);
   };
+  const pickMaster = (b, r) => {
+    const id = b.master_id !== undefined && b.master_id !== '' && b.master_id !== null ? Number(b.master_id) : r.master_id;
+    if (!id || !isMaster(id)) throw new HttpError(400, 'Выберите мастера', 'master');
+    return id;
+  };
 
   // Переходы: действие → кто может, из каких статусов, что делает.
   const actions = {
-    send_check: { roles: OFFICE, from: ['new'], run: (r, b, me) => {
-      const masterId = Number(b.master_id ?? r.master_id);
-      if (!isMaster(masterId)) throw new HttpError(400, 'Выберите мастера');
-      return setStatus(r, 'check', me, text(b.note), { master_id: masterId });
-    } },
+    send_check: { roles: OFFICE, from: ['new'], run: (r, b, me) => setStatus(r, 'check', me, text(b.note), { master_id: pickMaster(b, { master_id: null }) }) },
     submit_diagnosis: { roles: ['master', 'repairs'], from: ['check'], run: (r, b, me) => {
       const diagnosis = str(b.diagnosis, 'Что нашли при осмотре');
       const list = readItems(b.items);
@@ -213,34 +262,74 @@ export function serviceRoutes(c) {
       addItems(r.id, list, 'check');
       return setStatus(r, 'review', me, '', { diagnosis: text(diagnosis) });
     } },
+    // клиент согласился: администратор назначает ответственного мастера (по умолчанию — мастер диагностики) и предоплату
     agree: { roles: OFFICE, from: ['review'], run: (r, b, me) => {
       const { total, paid } = money(r);
+      const master = pickMaster(b, r);
       const prepay = cents(num(b.prepay ?? 0, 'Предоплата'));
       if (prepay > total + 0.005) throw new HttpError(400, 'Предоплата больше суммы ремонта');
-      if (prepay <= paid + 0.005) return setStatus(r, 'repair', me, prepay ? `Предоплата ${prepay}` : 'Без предоплаты', { pay_target: prepay });
-      return setStatus(r, 'prepay', me, `Предоплата ${prepay}`, { pay_target: prepay });
+      const who = master !== r.master_id ? `, ответственный мастер ${masterName(master)}` : '';
+      if (prepay <= paid + 0.005) {
+        needContract(r);
+        return setStatus(r, 'repair', me, `${prepay ? `Предоплата ${prepay}` : 'Без предоплаты'}${who}`, { pay_target: prepay, master_id: master });
+      }
+      return setStatus(r, 'prepay', me, `Предоплата ${prepay}${who}`, { pay_target: prepay, master_id: master });
     } },
-    refuse: { roles: OFFICE, from: ['new', 'check', 'review', 'parts'], run: (r, b, me) => {
+    // отказ клиента: причина обязательна; оплаченное можно вернуть (РКО «Возврат клиенту») или оставить за диагностику
+    refuse: { roles: OFFICE, from: REFUSABLE, run: (r, b, me) => {
       const reason = str(b.reason, 'Причина отказа');
+      const { paid } = money(r);
+      const refund = paid > 0.005 ? cents(num(b.refund ?? 0, 'Сумма возврата')) : 0;
+      if (refund > paid + 0.005) throw new HttpError(400, `Вернуть можно не больше оплаченного: ${paid} сомони`);
+      let note = reason;
+      if (refund > 0) {
+        const v = fullView(r);
+        const f = cashFields({ ...b, amount: refund, entry_date: todayStr(), category: CAT.refund, counterparty: v.client.full_name, responsible: me.full_name,
+          description: `Заявка №${r.id}: ${v.car.title}${v.car.plate ? `, ${v.car.plate}` : ''}. Возврат при отказе` }, 'expense');
+        ensureFunds(db.prepare('SELECT * FROM accounts WHERE id = ?').get(f.account_id), f.amount, f.entry_date, null, b);
+        const cashId = insertCash('expense', f);
+        db.prepare('UPDATE cash_entries SET repair_id = ? WHERE id = ?').run(r.id, cashId);
+        note += `. Возврат ${refund} сомони`;
+      }
+      const kept = cents(paid - refund);
+      if (kept > 0) note += `. Оставлено за диагностику ${kept} сомони`;
       db.prepare("DELETE FROM repair_items WHERE repair_id = ? AND stage = 'parts_pending'").run(r.id);
-      return setStatus(r, 'refused', me, reason, { refusal_reason: text(reason, 500) });
+      return setStatus(r, 'refused', me, note, { refusal_reason: text(reason, 500), kept_amount: kept });
     } },
     request_parts: { roles: ['master', 'repairs'], from: ['repair'], run: (r, b, me) => {
       const list = readItems(b.items, { kinds: ['part', 'work'] });
       addItems(r.id, list, 'parts_pending');
-      return setStatus(r, 'parts', me, text(b.note), { master_note: text(b.note) });
+      return setStatus(r, 'parts', me, text(b.note), { master_note: text(b.note), parts_mode: '' });
     } },
+    // запчасть покупает сервис: отдельная накладная на запчасти (партия) и сумма доплаты
     agree_parts: { roles: OFFICE, from: ['parts'], run: (r, b, me) => {
+      if (r.parts_mode === 'client') throw new HttpError(409, 'Клиент везёт запчасть сам: отметьте «Запчасть получена»');
       const { pending_total: pending, paid, total } = money(r);
-      db.prepare("UPDATE repair_items SET stage = 'parts' WHERE repair_id = ? AND stage = 'parts_pending'").run(r.id);
+      const batch = (db.prepare('SELECT MAX(batch) AS b FROM repair_items WHERE repair_id = ?').get(r.id).b ?? 0) + 1;
+      if (Array.isArray(b.costs)) for (const x of b.costs) db.prepare("UPDATE repair_items SET cost = ? WHERE id = ? AND repair_id = ? AND stage = 'parts_pending'").run(num(x.cost ?? 0, 'Закупка'), Number(x.id), r.id);
+      db.prepare("UPDATE repair_items SET stage = 'parts', batch = ? WHERE repair_id = ? AND stage = 'parts_pending'").run(batch, r.id);
       const amount = cents(num(b.amount ?? pending, 'Доплата'));
       if (amount > total + pending - paid + 0.005) throw new HttpError(400, 'Доплата больше остатка по заявке');
-      if (amount <= 0.005) return setStatus(r, 'repair', me, 'Запчасти согласованы, без доплаты');
-      return setStatus(r, 'extra_pay', me, `Доплата ${amount}`, { pay_target: cents(paid + amount) });
+      if (amount <= 0.005) return setStatus(r, 'repair', me, `Запчасти покупает сервис (накладная на запчасти №${r.id}-${batch}), без доплаты`, { parts_mode: 'service' });
+      return setStatus(r, 'extra_pay', me, `Запчасти покупает сервис (накладная на запчасти №${r.id}-${batch}). Доплата ${amount}`, { pay_target: cents(paid + amount), parts_mode: 'service' });
+    } },
+    // клиент привезёт запчасть сам: доплаты нет, ждём запчасть
+    parts_client: { roles: OFFICE, from: ['parts'], run: (r, b, me) => {
+      for (const i of db.prepare("SELECT * FROM repair_items WHERE repair_id = ? AND stage = 'parts_pending'").all(r.id)) {
+        if (i.kind === 'part') db.prepare("UPDATE repair_items SET stage = 'parts', price = 0, cost = 0, name = ? WHERE id = ?").run(/запчасть клиента/.test(i.name) ? i.name : `${i.name} (запчасть клиента)`, i.id);
+        else db.prepare("UPDATE repair_items SET stage = 'parts' WHERE id = ?").run(i.id);
+      }
+      db.prepare('UPDATE repairs SET parts_mode = ? WHERE id = ?').run('client', r.id);
+      log(r, r.status, me, text(b.note) || 'Клиент привезёт запчасть сам, доплаты нет');
+      return getRepair(r.id);
+    } },
+    parts_received: { roles: ['master', 'repairs'], from: ['parts'], run: (r, b, me) => {
+      if (r.parts_mode !== 'client') throw new HttpError(409, 'Сначала решите, кто покупает запчасть');
+      return setStatus(r, 'repair', me, text(b.note) || 'Запчасть получена от клиента');
     } },
     decline_parts: { roles: OFFICE, from: ['parts'], run: (r, b, me) => {
       db.prepare("DELETE FROM repair_items WHERE repair_id = ? AND stage = 'parts_pending'").run(r.id);
-      return setStatus(r, 'repair', me, text(b.note) || 'Клиент отказался от запчасти, ремонт продолжается без неё');
+      return setStatus(r, 'repair', me, text(b.note) || 'Клиент отказался от запчасти, ремонт продолжается без неё', { parts_mode: '' });
     } },
     finish: { roles: ['master', 'repairs'], from: ['repair'], run: (r, b, me) => setStatus(r, 'done', me, text(b.note), b.note ? { master_note: text(b.note) } : {}) },
     to_payment: { roles: OFFICE, from: ['done'], run: (r, b, me) => {
@@ -250,11 +339,24 @@ export function serviceRoutes(c) {
     } },
     issue: { roles: OFFICE, from: ['closed', 'refused'], run: (r, b, me) => {
       if (r.status === 'refused') { // машину отдают и после отказа: статус остаётся «Отказался», в истории отмечается выдача
-        db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_id, user_name, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .run(r.id, r.status, r.status, me.id, me.full_name, 'Машина выдана клиенту', now());
+        log(r, r.status, me, 'Машина выдана клиенту');
         return getRepair(r.id);
       }
       return setStatus(r, 'issued', me, text(b.note));
+    } },
+    // директор вручную ставит любой статус; причина обязательна и пишется в историю
+    set_status: { roles: ['access'], from: Object.keys(REPAIR_STATUSES), run: (r, b, me) => {
+      const to = String(b.status ?? '');
+      if (!REPAIR_STATUSES[to]) throw new HttpError(400, 'Выберите статус');
+      if (to === r.status) throw new HttpError(400, 'Заявка уже в этом статусе');
+      const reason = str(b.reason, 'Причина смены статуса');
+      const extra = {};
+      if (b.master_id) extra.master_id = pickMaster(b, r);
+      const { total, paid } = money(r);
+      if (to === 'final_pay') extra.pay_target = total;
+      if (to === 'refused') { extra.kept_amount = paid; extra.refusal_reason = text(reason, 500); } else extra.kept_amount = 0;
+      if (b.pay_target !== undefined && b.pay_target !== '' && PAY_STATUSES[to]) extra.pay_target = cents(num(b.pay_target, 'Сумма к оплате'));
+      return setStatus(r, to, me, `Вручную: «${REPAIR_STATUSES[r.status]}» → «${REPAIR_STATUSES[to]}». Причина: ${reason}`, extra);
     } },
   };
 
@@ -263,16 +365,14 @@ export function serviceRoutes(c) {
   const repairData = (r) => {
     const v = fullView(r);
     const s = settings();
-    const n = (x) => Number(x).toLocaleString('ru-RU', { maximumFractionDigits: 2 });
     return {
       компания: s.company_name, номер: String(r.id), авто: [v.car.brand, v.car.model].filter(Boolean).join(' '), госномер: v.car.plate || '—',
-      сумма: n(v.total), предоплата: n(r.status === 'prepay' ? r.pay_target : v.paid), доплата: n(v.pending_total || v.due), остаток: n(Math.max(0, v.balance)), клиент: v.client.full_name,
+      сумма: money2(v.total), предоплата: money2(r.status === 'prepay' ? r.pay_target : v.paid), доплата: money2(v.pending_total || v.due), остаток: money2(Math.max(0, v.balance)), клиент: v.client.full_name,
     };
   };
-  const normPhone = (p) => {
-    const d = String(p).replace(/\D/g, '');
-    if (d.length === 9) return `992${d}`;
-    return d;
+  const smsPhone = (p) => {
+    const f = formatPhone(p);
+    return f ? f.replace(/\D/g, '') : String(p).replace(/\D/g, '');
   };
   async function sendSms(phone, body) {
     const s = settings();
@@ -293,28 +393,24 @@ export function serviceRoutes(c) {
   const contractText = (r, me) => {
     const v = fullView(r);
     const s = settings();
-    const n = (x) => Number(x).toLocaleString('ru-RU', { maximumFractionDigits: 2 });
     const list = v.items.filter((i) => i.stage !== 'parts_pending')
-      .map((i, k) => `   ${k + 1}. ${i.name} (${i.kind === 'part' ? 'запчасть' : 'работа'}): ${n(i.quantity)} × ${n(i.price)} = ${n(i.sum)} сомони`).join('\n') || '   по результатам осмотра';
+      .map((i, k) => `   ${k + 1}. ${i.name} (${i.kind === 'part' ? 'запчасть' : 'работа'}): ${money2(i.quantity)} × ${money2(i.price)} = ${money2(i.sum)} сомони`).join('\n') || '   по результатам осмотра';
     const fmtD = (d) => (d ? d.split('-').reverse().join('.') : '—');
     return fill(s.contract_template, {
       номер: `${r.id}`, дата: fmtD(todayStr()), компания: s.company_name, клиент: v.client.full_name, дата_рождения: fmtD(v.client.birth_date),
       паспорт: [v.client.passport, v.client.passport_issued].filter(Boolean).join(', ') || '—', телефон: v.client.phone || '—',
       авто: v.car.title, vin: v.car.vin || '—', госномер: v.car.plate || '—', техпаспорт: v.car.tech_passport || '—', пробег: r.mileage ?? '—',
-      работы: list, сумма: n(v.total), предоплата: n(r.pay_target || 0), гарантия: s.warranty, администратор: me.full_name, реквизиты: s.company_details,
+      работы: list, сумма: money2(v.total), предоплата: money2(r.pay_target || 0), гарантия: s.warranty, администратор: me.full_name, реквизиты: s.company_details,
+      инн: s.company_inn || '—', тел_компании: s.company_phone || '—',
     });
   };
 
   // ---------- Уведомления: что ждёт действия от меня ----------
-  const byStatus = (owner) => {
-    const statuses = Object.keys(STATUS_OWNER).filter((k) => STATUS_OWNER[k] === owner);
-    return db.prepare(`SELECT * FROM repairs WHERE status IN (${statuses.map(() => '?').join(',')}) ORDER BY status_at`).all(...statuses);
-  };
-  // Задачи по разделам: заявки ждут администратора, касса ждёт оплату, мастер ждёт свои машины.
+  // Одна функция needsOffice для бейджа «Заявки», вкладки «Нужно действие» и дашборда.
+  const officeQueue = () => db.prepare('SELECT * FROM repairs ORDER BY status_at').all().filter((r) => needsOffice(r.status));
   const tasksFor = (me) => {
     const by = {};
-    if (can(me, 'repairs')) by.repairs = byStatus('admin');
-    if (can(me, 'topay')) by.topay = byStatus('cashier');
+    if (can(me, 'repairs')) by.repairs = officeQueue();
     if (can(me, 'master') && me.role !== 'director') by.master = db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status IN ('check', 'repair') ORDER BY status_at").all(me.employee_id ?? -1);
     const seen = new Map();
     for (const rows of Object.values(by)) for (const r of rows) seen.set(r.id, r);
@@ -323,6 +419,9 @@ export function serviceRoutes(c) {
       return { id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], status_at: r.status_at, car: [car.brand, car.model, car.plate].filter(Boolean).join(' ') };
     }) };
   };
+  const mineList = (me) => (me.role === 'director'
+    ? db.prepare("SELECT * FROM repairs WHERE master_id IS NOT NULL AND status NOT IN ('issued', 'refused', 'closed') ORDER BY status_at DESC").all()
+    : db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused', 'closed') ORDER BY status_at DESC").all(me.employee_id ?? -1)).map(masterView);
 
   const R = (method, re, roles, handler) => [method, re, handler, roles];
   return [
@@ -336,7 +435,7 @@ export function serviceRoutes(c) {
       return loginReply(req, db.prepare('SELECT * FROM users WHERE id = ?').get(id));
     })),
     R('POST', /^\/api\/auth\/login$/, 'public', (_, body, __, ___, req) => {
-      const login = String(body.login ?? '').trim();
+      const login = String(body.login ?? '').trim().toLowerCase();
       if (!loginAllowed(login)) throw new HttpError(429, 'Слишком много попыток. Подождите 10 минут');
       const u = db.prepare('SELECT * FROM users WHERE login = ? AND active = 1').get(login);
       if (!u || !checkPassword(body.password ?? '', u.password_hash)) { loginFailed(login); throw new HttpError(401, 'Неверный логин или пароль'); }
@@ -356,12 +455,12 @@ export function serviceRoutes(c) {
     }),
 
     // --- пользователи ---
-    R('GET', /^\/api\/users$/, ACCESS, () => db.prepare('SELECT id, login, full_name, role, sections, employee_id, phone, active, created_at FROM users ORDER BY active DESC, role, full_name').all()
+    R('GET', /^\/api\/users$/, ACCESS, () => db.prepare('SELECT id, login, full_name, role, employee_id, phone, active, created_at FROM users ORDER BY active DESC, role, full_name').all()
       .map((u) => ({ ...u, sections: sectionsOf(u), role_label: ROLES[u.role] }))),
     R('POST', /^\/api\/users$/, ACCESS, (_, body) => {
       const f = userFields(body);
       if (db.prepare('SELECT 1 FROM users WHERE login = ?').get(f.login)) throw new HttpError(409, 'Такой логин уже занят');
-      const id = Number(db.prepare('INSERT INTO users (login, full_name, role, phone, password_hash, sections, employee_id) VALUES (?, ?, ?, ?, ?, ?, ?)').run(f.login, f.full_name, f.role, f.phone, hashPassword(f.password), f.sections, f.employee_id).lastInsertRowid);
+      const id = Number(db.prepare('INSERT INTO users (login, full_name, role, phone, password_hash, employee_id) VALUES (?, ?, ?, ?, ?, ?)').run(f.login, f.full_name, f.role, f.phone, hashPassword(f.password), f.employee_id).lastInsertRowid);
       return new Reply(201, { id });
     }),
     R('PUT', /^\/api\/users\/(\d+)$/, ACCESS, ([id], body, __, me) => {
@@ -369,22 +468,47 @@ export function serviceRoutes(c) {
       if (!u) throw new HttpError(404, 'Пользователь не найден');
       const f = userFields(body, u);
       const active = body.active === false || body.active === 0 ? 0 : 1;
-      if (u.id === me.id && (f.role !== u.role || !active)) throw new HttpError(400, 'Нельзя менять свою должность или отключать самого себя');
-      if (f.role === 'director' && u.role !== 'director' && me.role !== 'director') throw new HttpError(403, 'Главного админа назначает только главный админ');
-      if (u.role === 'director' && me.role !== 'director') throw new HttpError(403, 'Главного админа меняет только главный админ');
+      if (u.id === me.id && (f.role !== u.role || !active)) throw new HttpError(400, 'Нельзя менять свою роль или отключать самого себя');
       if (db.prepare('SELECT 1 FROM users WHERE login = ? AND id <> ?').get(f.login, u.id)) throw new HttpError(409, 'Такой логин уже занят');
-      db.prepare('UPDATE users SET login = ?, full_name = ?, role = ?, phone = ?, active = ?, sections = ?, employee_id = ? WHERE id = ?').run(f.login, f.full_name, f.role, f.phone, active, f.sections, f.employee_id, u.id);
+      db.prepare('UPDATE users SET login = ?, full_name = ?, role = ?, phone = ?, active = ?, employee_id = ? WHERE id = ?').run(f.login, f.full_name, f.role, f.phone, active, f.employee_id, u.id);
       if (f.password) db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(f.password), u.id);
-      if (!active || f.password) db.prepare('DELETE FROM sessions WHERE user_id = ? AND user_id <> ?').run(u.id, me.id);
+      if (!active || f.password || f.role !== u.role) db.prepare('DELETE FROM sessions WHERE user_id = ? AND user_id <> ?').run(u.id, me.id);
       return { ok: true };
     }),
+    // Логин сотрудника: создаётся и меняется в карточке сотрудника (логин, роль, пароль или сброс пароля, вкл./выкл.)
+    R('PUT', /^\/api\/employees\/(\d+)\/login$/, ACCESS, ([id], body, __, me) => tx(() => {
+      const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
+      if (!emp) throw new HttpError(404, 'Сотрудник не найден');
+      const u = db.prepare('SELECT * FROM users WHERE employee_id = ? ORDER BY active DESC, id LIMIT 1').get(emp.id);
+      const f = userFields({ ...body, full_name: emp.full_name, employee_id: emp.id }, u);
+      if (db.prepare('SELECT 1 FROM users WHERE login = ? AND id <> ?').get(f.login, u?.id ?? -1)) throw new HttpError(409, 'Такой логин уже занят');
+      const active = body.active === false ? 0 : 1;
+      if (emp.dismissed_at && emp.dismissed_at <= todayStr() && active) throw new HttpError(400, 'Сотрудник уволен: вход в CRM ему закрыт');
+      if (!u) {
+        db.prepare('INSERT INTO users (login, full_name, role, phone, password_hash, employee_id, active) VALUES (?, ?, ?, ?, ?, ?, ?)').run(f.login, emp.full_name, f.role, emp.phone, hashPassword(f.password), emp.id, active);
+      } else {
+        if (u.id === me.id && (f.role !== u.role || !active)) throw new HttpError(400, 'Нельзя менять свою роль или отключать самого себя');
+        db.prepare('UPDATE users SET login = ?, full_name = ?, role = ?, active = ? WHERE id = ?').run(f.login, emp.full_name, f.role, active, u.id);
+        if (f.password) db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(f.password), u.id);
+        if (!active || f.password || f.role !== u.role) db.prepare('DELETE FROM sessions WHERE user_id = ? AND user_id <> ?').run(u.id, me.id);
+      }
+      return db.prepare('SELECT id, login, role, active FROM users WHERE employee_id = ? ORDER BY active DESC, id LIMIT 1').get(emp.id);
+    })),
 
     // --- настройки ---
-    R('GET', /^\/api\/settings$/, ACCESS, () => settings()),
+    R('GET', /^\/api\/settings$/, ACCESS, () => ({ ...settings(), missing: missingRequisites() })),
     R('PUT', /^\/api\/settings$/, ACCESS, (_, body) => {
       const cur = settings();
       const next = { ...cur };
       for (const k of ['company_name', 'company_details', 'warranty', 'sms_url', 'sms_body', 'contract_template']) if (body[k] !== undefined) next[k] = text(body[k], 20000);
+      if (body.company_inn !== undefined) {
+        next.company_inn = text(body.company_inn, 20).replace(/\s/g, '');
+        if (!/^\d{9,12}$/.test(next.company_inn)) throw new HttpError(400, 'ИНН: от 9 до 12 цифр');
+      }
+      if (body.company_phone !== undefined) {
+        next.company_phone = formatPhone(body.company_phone);
+        if (!next.company_phone) throw new HttpError(400, 'Телефон компании: +992 и 9 цифр');
+      }
       if (body.sms_mode !== undefined) next.sms_mode = body.sms_mode === 'http' ? 'http' : 'off';
       if (body.sms_method !== undefined) next.sms_method = body.sms_method === 'POST' ? 'POST' : 'GET';
       if (body.prepay_percent !== undefined) next.prepay_percent = Math.min(100, num(body.prepay_percent, 'Процент предоплаты'));
@@ -392,16 +516,20 @@ export function serviceRoutes(c) {
       if (next.sms_url && !/^https?:\/\//.test(next.sms_url)) throw new HttpError(400, 'Адрес SMS-шлюза должен начинаться с http:// или https://');
       if (!next.company_name) throw new HttpError(400, 'Заполните название компании');
       db.prepare("INSERT INTO app_meta (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(next));
-      return next;
+      return { ...next, missing: missingRequisites(next) };
     }),
 
     // --- справочники сервиса ---
-    R('GET', /^\/api\/service\/meta$/, ALL, () => ({
-      statuses: Object.entries(REPAIR_STATUSES).map(([key, label]) => ({ key, label, owner: STATUS_OWNER[key] })),
-      roles: Object.entries(ROLES).map(([key, label]) => ({ key, label })),
-      masters: masters(), sections: Object.entries(SECTIONS).map(([key, label]) => ({ key, label })), role_sections: ROLE_SECTIONS,
-      prepay_percent: settings().prepay_percent, sms_templates: settings().sms_templates, company_name: settings().company_name, company_details: settings().company_details,
-    })),
+    R('GET', /^\/api\/service\/meta$/, ALL, () => {
+      const s = settings();
+      return {
+        statuses: Object.entries(REPAIR_STATUSES).map(([key, label]) => ({ key, label, owner: STATUS_OWNER[key], needs_office: needsOffice(key), master_required: MASTER_REQUIRED.includes(key), refusable: REFUSABLE.includes(key) })),
+        roles: Object.entries(ROLES).map(([key, label]) => ({ key, label })),
+        masters: masters(), sections: Object.entries(SECTIONS).map(([key, label]) => ({ key, label })), role_sections: ROLE_SECTIONS,
+        prepay_percent: s.prepay_percent, sms_templates: s.sms_templates, company_name: s.company_name, company_details: s.company_details,
+        company_inn: s.company_inn, company_phone: s.company_phone, missing_requisites: missingRequisites(s),
+      };
+    }),
     R('GET', /^\/api\/me\/tasks$/, ALL, (_, __, ___, me) => tasksFor(me)),
 
     // --- клиенты ---
@@ -410,10 +538,12 @@ export function serviceRoutes(c) {
       const digits = term.replace(/\D/g, '');
       return db.prepare('SELECT * FROM clients ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE').all().map(clientView)
         .filter((cl) => !term || cl.full_name.toLowerCase().includes(term) || (digits.length >= 3 && cl.phone.replace(/\D/g, '').includes(digits))
-          || cl.passport.toLowerCase().includes(term) || cl.cars.some((x) => x.vin.toLowerCase().includes(term) || x.plate.toLowerCase().replace(/\s/g, '').includes(term.replace(/\s/g, ''))))
+          || cl.passport.toLowerCase().includes(term) || cl.cars.some((x) => x.vin.toLowerCase().includes(term) || plateKey(x.plate).toLowerCase().includes(plateKey(term).toLowerCase())))
         .map((cl) => ({ ...cl, repairs: db.prepare('SELECT COUNT(*) AS n FROM repairs WHERE client_id = ?').get(cl.id).n,
-          paid: cents(db.prepare("SELECT COALESCE(SUM(e.amount_tjs), 0) AS s FROM cash_entries e JOIN repairs r ON r.id = e.repair_id WHERE r.client_id = ? AND e.kind = 'income'").get(cl.id).s) }));
+          paid: cents(db.prepare("SELECT COALESCE(SUM(CASE WHEN e.kind = 'income' THEN e.amount_tjs ELSE -e.amount_tjs END), 0) AS s FROM cash_entries e JOIN repairs r ON r.id = e.repair_id WHERE r.client_id = ? AND (e.kind = 'income' OR e.category = ?)").get(cl.id, CAT.refund).s) }));
     }),
+    // проверка на дубль до сохранения: форма показывает найденных клиентов
+    R('POST', /^\/api\/clients\/check$/, ['clients', 'repairs'], (_, body) => ({ matches: findDuplicates(formatPhone(body.phone), body.car ? { vin: text(body.car.vin, 20).toUpperCase(), plate: text(body.car.plate, 20) } : null, Number(body.except_id) || null) })),
     R('GET', /^\/api\/clients\/(\d+)$/, ['clients', 'repairs'], ([id]) => {
       const cl = clientView(getClient(id));
       return { ...cl, repairs: db.prepare('SELECT * FROM repairs WHERE client_id = ? ORDER BY id DESC').all(id).map(listView),
@@ -421,13 +551,16 @@ export function serviceRoutes(c) {
     }),
     R('POST', /^\/api\/clients$/, ['clients', 'repairs'], (_, body) => tx(() => {
       const f = clientFields(body);
+      const car = body.car ? carFields(body.car) : null;
+      if (body.force_new !== true) rejectDuplicates(findDuplicates(f.phone, car));
       const id = insertClient(f);
-      if (body.car) insertCar(id, carFields(body.car));
+      if (car) insertCar(id, car);
       return new Reply(201, clientView(getClient(id)));
     })),
     R('PUT', /^\/api\/clients\/(\d+)$/, ['clients', 'repairs'], ([id], body) => {
       getClient(id);
       const f = clientFields(body);
+      if (body.force_new !== true) rejectDuplicates(findDuplicates(f.phone, null, Number(id)));
       db.prepare('UPDATE clients SET last_name = ?, first_name = ?, middle_name = ?, birth_date = ?, phone = ?, passport = ?, passport_issued = ?, address = ?, note = ? WHERE id = ?')
         .run(f.last_name, f.first_name, f.middle_name, f.birth_date, f.phone, f.passport, f.passport_issued, f.address, f.note, id);
       return clientView(getClient(id));
@@ -438,7 +571,12 @@ export function serviceRoutes(c) {
       db.prepare('DELETE FROM clients WHERE id = ?').run(id);
       return new Reply(204, null);
     })),
-    R('POST', /^\/api\/clients\/(\d+)\/cars$/, ['clients', 'repairs'], ([id], body) => { getClient(id); return new Reply(201, { id: insertCar(Number(id), carFields(body)) }); }),
+    R('POST', /^\/api\/clients\/(\d+)\/cars$/, ['clients', 'repairs'], ([id], body) => {
+      getClient(id);
+      const f = carFields(body);
+      if (body.force_new !== true) rejectDuplicates(findDuplicates(null, f, Number(id)));
+      return new Reply(201, { id: insertCar(Number(id), f) });
+    }),
     R('PUT', /^\/api\/cars\/(\d+)$/, ['clients', 'repairs'], ([id], body) => {
       const car = db.prepare('SELECT * FROM cars WHERE id = ?').get(id);
       if (!car) throw new HttpError(404, 'Машина не найдена');
@@ -457,11 +595,10 @@ export function serviceRoutes(c) {
     R('GET', /^\/api\/repairs$/, ALL, (_, __, q, me) => {
       const payList = () => db.prepare("SELECT * FROM repairs WHERE status IN ('prepay', 'extra_pay', 'final_pay') ORDER BY status_at").all().map(cashierView);
       if (q.get('pay') && (can(me, 'topay') || can(me, 'repairs'))) return payList();
-      if (q.get('mine') && can(me, 'master')) return db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.employee_id ?? -1).map(masterView);
-      const seesAll = ['repairs', 'clients', 'dashboard', 'staff'].some((k) => can(me, k));
-      if (!seesAll) {
+      if (q.get('mine') && can(me, 'master')) return mineList(me);
+      if (level(me) !== 'full') {
         if (can(me, 'topay')) return payList();
-        if (can(me, 'master')) return db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.employee_id ?? -1).map(masterView);
+        if (can(me, 'master')) return mineList(me);
         throw new HttpError(403, 'Нет доступа к заявкам');
       }
       const status = q.get('status');
@@ -473,38 +610,54 @@ export function serviceRoutes(c) {
       if (level(me) === 'pay' && !PAY_STATUSES[r.status]) throw new HttpError(403, 'Заявка не ждёт оплаты');
       return viewFor(r, me);
     }),
+    // Новая заявка создаётся в статусе «Новый», без мастера. Паспорт клиента обязателен.
     R('POST', /^\/api\/repairs$/, OFFICE, (_, body, __, me) => tx(() => {
       let clientId = Number(body.client_id) || null;
+      let carIn = null;
+      if (!Number(body.car_id)) carIn = carFields(body.car ?? {});
       if (clientId) getClient(clientId);
-      else clientId = insertClient(clientFields(body.client ?? {}));
+      else {
+        const f = clientFields(body.client ?? {});
+        if (body.force_new !== true) rejectDuplicates(findDuplicates(f.phone, carIn));
+        clientId = insertClient(f);
+      }
+      // паспорт можно дописать существующему клиенту прямо в форме заявки
+      const pass = body.passport ?? body.client ?? {};
+      if (text(pass.passport)) db.prepare('UPDATE clients SET passport = ? WHERE id = ?').run(text(pass.passport, 40), clientId);
+      if (text(pass.passport_issued)) db.prepare('UPDATE clients SET passport_issued = ? WHERE id = ?').run(text(pass.passport_issued, 200), clientId);
+      const cl = getClient(clientId);
+      if (!cl.passport.trim()) throw new HttpError(400, 'Заполните паспорт клиента: серия и номер', 'passport');
+      if (!cl.passport_issued.trim()) throw new HttpError(400, 'Заполните паспорт клиента: кем и когда выдан', 'passport');
       let carId = Number(body.car_id) || null;
       if (carId) {
         const car = db.prepare('SELECT * FROM cars WHERE id = ?').get(carId);
         if (!car || car.client_id !== clientId) throw new HttpError(400, 'Машина не принадлежит клиенту');
-      } else carId = insertCar(clientId, carFields(body.car ?? {}));
+      } else {
+        if (Number(body.client_id) && body.force_new !== true) rejectDuplicates(findDuplicates(null, carIn, clientId));
+        carId = insertCar(clientId, carIn);
+      }
       const open = db.prepare("SELECT id FROM repairs WHERE car_id = ? AND status NOT IN ('issued', 'refused', 'closed')").get(carId);
       if (open) throw new HttpError(409, `По этой машине уже есть открытая заявка №${open.id}`);
       const mileage = body.mileage === '' || body.mileage == null ? null : Math.round(num(body.mileage, 'Пробег'));
       const id = Number(db.prepare('INSERT INTO repairs (client_id, car_id, complaint, mileage, status_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(clientId, carId, str(body.complaint, 'Жалоба клиента').slice(0, 2000), mileage, now(), me.id, now()).lastInsertRowid);
       db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_id, user_name, at) VALUES (?, NULL, ?, ?, ?, ?)').run(id, 'new', me.id, me.full_name, now());
-      let r = getRepair(id);
-      if (body.master_id) r = actions.send_check.run(r, { master_id: body.master_id }, me);
-      return new Reply(201, fullView(r));
+      return new Reply(201, fullView(getRepair(id)));
     })),
     R('PUT', /^\/api\/repairs\/(\d+)$/, OFFICE, ([id], body) => {
       const r = getRepair(id);
       if (FINAL.includes(r.status)) throw new HttpError(409, 'Заявка закрыта, изменить нельзя');
       const mileage = body.mileage === '' || body.mileage == null ? null : Math.round(num(body.mileage, 'Пробег'));
       let masterId = r.master_id;
-      if (body.master_id !== undefined && Number(body.master_id) !== r.master_id) {
-        if (!isMaster(body.master_id)) throw new HttpError(400, 'Выберите мастера');
-        masterId = Number(body.master_id);
+      if (body.master_id !== undefined && Number(body.master_id || 0) !== (r.master_id ?? 0)) {
+        if (!body.master_id && MASTER_REQUIRED.includes(r.status)) throw new HttpError(400, `В статусе «${REPAIR_STATUSES[r.status]}» мастер обязателен`);
+        if (body.master_id && !isMaster(body.master_id)) throw new HttpError(400, 'Выберите мастера');
+        masterId = body.master_id ? Number(body.master_id) : null;
       }
       db.prepare('UPDATE repairs SET complaint = ?, mileage = ?, master_id = ? WHERE id = ?').run(str(body.complaint, 'Жалоба клиента').slice(0, 2000), mileage, masterId, id);
       return fullView(getRepair(id));
     }),
-    // администратор правит накладную (цены, строки) до оплаты остатка
+    // администратор правит накладную (цены, строки, закупочную цену запчастей) до оплаты остатка
     R('PUT', /^\/api\/repairs\/(\d+)\/items$/, OFFICE, ([id], body) => tx(() => {
       const r = getRepair(id);
       need(r, ['check', 'review', 'repair', 'parts', 'done', 'prepay', 'extra_pay'], 'Изменить накладную нельзя');
@@ -514,11 +667,12 @@ export function serviceRoutes(c) {
       for (const it of list) {
         const name = text(it.name, 200);
         if (!name) continue;
-        const f = { kind: it.kind === 'part' ? 'part' : 'work', name, quantity: num(it.quantity ?? 1, 'Количество', { positive: true }), price: num(it.price, `Цена «${name.slice(0, 40)}»`) };
+        const kind = it.kind === 'part' ? 'part' : 'work';
+        const f = { kind, name, quantity: qty(it.quantity, name), price: num(it.price, `Цена «${name.slice(0, 40)}»`), cost: kind === 'part' ? num(it.cost ?? 0, `Закупка «${name.slice(0, 40)}»`) : 0 };
         const old = it.id ? db.prepare('SELECT * FROM repair_items WHERE id = ? AND repair_id = ?').get(Number(it.id), r.id) : null;
-        if (old) { db.prepare('UPDATE repair_items SET kind = ?, name = ?, quantity = ?, price = ? WHERE id = ?').run(f.kind, f.name, f.quantity, f.price, old.id); keep.add(old.id); }
-        else keep.add(Number(db.prepare('INSERT INTO repair_items (repair_id, kind, name, quantity, price, stage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .run(r.id, f.kind, f.name, f.quantity, f.price, r.status === 'parts' ? 'parts_pending' : 'admin', now()).lastInsertRowid));
+        if (old) { db.prepare('UPDATE repair_items SET kind = ?, name = ?, quantity = ?, price = ?, cost = ? WHERE id = ?').run(f.kind, f.name, f.quantity, f.price, f.cost, old.id); keep.add(old.id); }
+        else keep.add(Number(db.prepare('INSERT INTO repair_items (repair_id, kind, name, quantity, price, cost, stage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(r.id, f.kind, f.name, f.quantity, f.price, f.cost, r.status === 'parts' ? 'parts_pending' : 'admin', now()).lastInsertRowid));
       }
       for (const it of db.prepare('SELECT id FROM repair_items WHERE repair_id = ?').all(r.id)) if (!keep.has(it.id)) db.prepare('DELETE FROM repair_items WHERE id = ?').run(it.id);
       const m = money(r);
@@ -534,12 +688,20 @@ export function serviceRoutes(c) {
       need(r, a.from, 'Действие недоступно');
       return viewFor(a.run(r, body, me), me);
     })),
+    // комментарии по заявке: кто, когда, что; видны администратору и мастеру
+    R('POST', /^\/api\/repairs\/(\d+)\/comments$/, ALL, ([id], body, __, me) => {
+      const r = getRepair(id);
+      if (!can(me, 'repairs') && !(can(me, 'master') && r.master_id === me.employee_id)) throw new HttpError(403, 'Комментировать эту заявку нельзя');
+      db.prepare('INSERT INTO repair_comments (repair_id, user_id, user_name, text, at) VALUES (?, ?, ?, ?, ?)').run(r.id, me.id, me.full_name, str(body.text, 'Комментарий').slice(0, 2000), now());
+      return new Reply(201, comments(r.id));
+    }),
     // оплата в кассе: приходный ордер привязывается к заявке; когда нужная сумма собрана, заявка идёт дальше сама
     R('POST', /^\/api\/repairs\/(\d+)\/pay$/, MONEY, ([id], body, __, me) => tx(() => {
       const r = getRepair(id);
       need(r, Object.keys(PAY_STATUSES), 'Оплата не ожидается');
+      needContract(r);
       const v = fullView(r);
-      const f = cashFields({ ...body, category: PAY_STATUSES[r.status], counterparty: v.client.full_name, responsible: me.full_name,
+      const f = cashFields({ ...body, entry_date: todayStr(), category: PAY_STATUSES[r.status], counterparty: v.client.full_name, responsible: me.full_name,
         description: `Заявка №${r.id}: ${v.car.title}${v.car.plate ? `, ${v.car.plate}` : ''}` }, 'income');
       if (f.amount_tjs > cents(v.total - v.paid) + 0.005) throw new HttpError(400, `Сумма больше остатка по заявке (${cents(v.total - v.paid)} сомони)`);
       const cashId = insertCash('income', f);
@@ -548,25 +710,28 @@ export function serviceRoutes(c) {
       let next = getRepair(r.id);
       if (paid >= r.pay_target - 0.005) next = setStatus(r, r.status === 'final_pay' ? 'closed' : 'repair', me, `Оплачено ${f.amount_tjs}`);
       const receipt = db.prepare('SELECT number, entry_date, amount, amount_tjs, category FROM cash_entries WHERE id = ?').get(cashId);
-      return new Reply(201, { receipt: { ...receipt, client: v.client.full_name, car: v.car.title, plate: v.car.plate, repair_id: r.id, total: v.total, paid, left: cents(v.total - paid), cashier: me.full_name, company: settings().company_name, company_details: settings().company_details },
+      const s = settings();
+      return new Reply(201, { receipt: { ...receipt, client: v.client.full_name, car: v.car.title, plate: v.car.plate, repair_id: r.id, total: v.total, paid, left: cents(v.total - paid), cashier: me.full_name, company: s.company_name, company_details: s.company_details },
         status: next.status, status_label: REPAIR_STATUSES[next.status] });
     })),
 
     // --- договор ---
-    R('GET', /^\/api\/repairs\/(\d+)\/contract$/, OFFICE, ([id], __, ___, me) => {
+    R('GET', /^\/api\/repairs\/(\d+)\/contract$/, VIEW, ([id], __, ___, me) => {
       const r = getRepair(id);
       const signed = db.prepare('SELECT * FROM contracts WHERE repair_id = ?').get(id);
-      return { draft: contractText(r, me), signed: signed ?? null, company_details: settings().company_details, company_name: settings().company_name };
+      const s = settings();
+      return { draft: contractText(r, me), signed: signed ?? null, company_details: s.company_details, company_name: s.company_name, company_inn: s.company_inn, company_phone: s.company_phone, missing: missingRequisites(s) };
     }),
     R('POST', /^\/api\/repairs\/(\d+)\/contract$/, OFFICE, ([id], body, __, me) => {
       const r = getRepair(id);
+      if (FINAL.includes(r.status)) throw new HttpError(409, 'Заявка закрыта: договор уже не меняется');
       const sig = String(body.signature ?? '');
       if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(sig) || sig.length > 400000) throw new HttpError(400, 'Подпись не получена: попросите клиента расписаться ещё раз');
       const body2 = contractText(r, me);
       db.prepare(`INSERT INTO contracts (repair_id, number, body, signature, signed_at, signed_by_user) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(repair_id) DO UPDATE SET body = excluded.body, signature = excluded.signature, signed_at = excluded.signed_at, signed_by_user = excluded.signed_by_user`)
         .run(r.id, String(r.id), body2, sig, now(), me.full_name);
-      db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_id, user_name, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(r.id, r.status, r.status, me.id, me.full_name, 'Клиент подписал договор', now());
+      log(r, r.status, me, 'Клиент подписал договор');
       return new Reply(201, db.prepare('SELECT * FROM contracts WHERE repair_id = ?').get(r.id));
     }),
 
@@ -583,7 +748,7 @@ export function serviceRoutes(c) {
       if (repairId) { const r = getRepair(repairId); clientId = r.client_id; }
       if (clientId) phone = getClient(clientId).phone;
       const msg = str(body.text, 'Текст SMS').slice(0, 480);
-      const to = normPhone(phone);
+      const to = smsPhone(phone);
       if (to.length < 9) throw new HttpError(400, 'У клиента не указан телефон');
       const out = await sendSms(to, msg);
       db.prepare('INSERT INTO sms_log (repair_id, client_id, phone, text, status, error, user_name, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(repairId, clientId, to, msg, out.status, out.error, me.full_name, now());

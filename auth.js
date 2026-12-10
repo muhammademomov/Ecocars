@@ -45,16 +45,12 @@ export function currentUser(db, req) {
   return { id: row.id, login: row.login, full_name: row.full_name, role: row.role, sections: sectionsOf(row), employee_id: row.employee_id, token: row.token };
 }
 
-// Главный админ видит всё; остальным открыто то, что он отметил (или набор по умолчанию для должности).
+// Что видит сотрудник, задаёт его роль: директор — всё, остальные — разделы своей роли.
 export function sectionsOf(u) {
-  if (u.role === 'director') return Object.keys(SECTIONS);
-  let list = null;
-  if (Array.isArray(u.sections)) list = u.sections;
-  else try { list = u.sections ? JSON.parse(u.sections) : null; } catch { list = null; }
-  return (Array.isArray(list) ? list : ROLE_SECTIONS[u.role] ?? []).filter((k) => SECTIONS[k]);
+  return (ROLE_SECTIONS[u.role] ?? []).filter((k) => SECTIONS[k]);
 }
-export const can = (me, key) => !!me && (me.role === 'director' || (me.sections ?? sectionsOf(me)).includes(key));
-export const publicUser = (u) => u && ({ id: u.id, login: u.login, full_name: u.full_name, role: u.role, role_label: ROLES[u.role], sections: sectionsOf(u) });
+export const can = (me, key) => !!me && (me.role === 'director' || sectionsOf(me).includes(key));
+export const publicUser = (u) => u && ({ id: u.id, login: u.login, full_name: u.full_name, role: u.role, role_label: ROLES[u.role], sections: sectionsOf(u), employee_id: u.employee_id ?? null });
 
 // Защита от перебора пароля: после 5 неудачных попыток вход с этим логином закрыт на 10 минут.
 const failures = new Map();
@@ -70,13 +66,3 @@ export function loginFailed(login) {
 }
 export const loginOk = (login) => failures.delete(login.toLowerCase());
 
-// Права на старые разделы (из Мероси Сино) задаются по началу пути: какой раздел нужен.
-const LEGACY = [
-  [/^\/api\/(cash|accounts|transfers|rates)(\/|$)/, ['cash', 'topay']],
-  [/^\/api\/(reports|fixed-assets)/, ['reports']],
-  [/^\/api\/(employees|employee-|hr)/, ['staff']],
-];
-export function legacySections(path) {
-  for (const [re, keys] of LEGACY) if (re.test(path)) return keys;
-  return ['access'];
-}

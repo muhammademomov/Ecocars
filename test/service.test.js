@@ -3,246 +3,399 @@ import assert from 'node:assert/strict';
 import { start } from './helpers.js';
 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(new Date());
+const shift = (day, n) => { const d = new Date(`${day}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
+// Команда: директор (boss), администратор, бухгалтер, два мастера. Логины создаются в карточке сотрудника.
 async function team(call, as) {
-  // мастера — сотрудники с должностью «Мастер»; их логины связаны с карточкой сотрудника
-  const emp = async (full_name) => (await call('/api/employees', 'POST', { full_name, position: 'Мастер', hire_date: '2026-01-10', salary: 3000 })).data.id;
-  const e1 = await emp('Бахтиёр');
-  const e2 = await emp('Умед');
-  for (const [login, full_name, role, employee_id] of [['admin', 'Мадина', 'admin'], ['master', 'Бахтиёр', 'master', e1], ['kassa', 'Нигина', 'cashier'], ['master2', 'Умед', 'master', e2]]) {
-    assert.equal((await call('/api/users', 'POST', { login, full_name, role, password: '1234', employee_id })).status, 201);
+  const emp = async (full_name, position) => (await call('/api/employees', 'POST', { full_name, position, hire_date: '2026-01-10', salary: 2600 })).data.id;
+  const ids = { admin: await emp('Мадина', 'Администратор'), acc: await emp('Нигина', 'Бухгалтер'), m1: await emp('Бахтиёр', 'Мастер'), m2: await emp('Умед', 'Мастер') };
+  for (const [key, login, role] of [['admin', 'admin', 'admin'], ['acc', 'buh', 'accountant'], ['m1', 'master', 'master'], ['m2', 'master2', 'master']]) {
+    const r = await call(`/api/employees/${ids[key]}/login`, 'PUT', { login, role, password: '1234' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
   }
-  const meta = (await call('/api/service/meta')).data;
-  return { admin: await as('admin', '1234'), master: await as('master', '1234'), kassa: await as('kassa', '1234'), master2: await as('master2', '1234'),
-    masterId: meta.masters.find((m) => m.full_name === 'Бахтиёр').id };
+  const accounts = (await call('/api/accounts')).data;
+  return {
+    admin: await as('admin', '1234'), buh: await as('buh', '1234'), master: await as('master', '1234'), master2: await as('master2', '1234'),
+    m1: ids.m1, m2: ids.m2, ids, cash: accounts.find((a) => a.kind === 'cash'),
+  };
 }
-const newRepair = (admin, masterId, extra = {}) => admin('/api/repairs', 'POST', {
-  client: { last_name: 'Рахимов', first_name: 'Фарход', birth_date: '1990-05-14', phone: '+992 90 555 12 34', passport: 'A1234567' },
-  car: { brand: 'Zeekr', model: '001', year: 2024, vin: 'LB37622Z4PX012345', plate: '0457 AB 01' },
-  complaint: 'Стук спереди справа', mileage: 18400, master_id: masterId, ...extra,
-});
+let seq = 0;
+const newRepair = (who, extra = {}) => {
+  seq += 1;
+  const n = String(seq).padStart(2, '0');
+  return who('/api/repairs', 'POST', {
+    client: { last_name: 'Рахимов', first_name: `Фарход${n}`, birth_date: '1990-05-14', phone: `+992 90 555 12 ${n}`, passport: `A12345${n}`, passport_issued: 'ОВД Сино, 2015' },
+    car: { brand: 'Zeekr', model: '001', year: 2024, vin: `LB37622Z4PX0123${n}`, plate: `04${n} AB 01` },
+    complaint: 'Стук спереди справа', mileage: 18400, ...extra,
+  });
+};
+const act = (who, id, action, body = {}) => who(`/api/repairs/${id}/action`, 'POST', { action, ...body });
+const fund = (call, cash, amount) => call('/api/cash', 'POST', { kind: 'income', entry_date: today(), category: 'Вклад учредителя / уставный капитал', account_id: cash.id, responsible: 'Директор', amount });
+const reports = async (call) => (await call(`/api/reports?from=2000-01-01&to=${today()}`)).data;
 
-test('вход: первый директор, неверный пароль, выход', async () => {
-  const { call, anon, as, close } = await start();
+// Довести заявку до нужного статуса (оплаты принимаются полностью).
+async function driveTo(t, id, target) {
+  const { admin, master, m1, cash } = t;
+  const path = ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'done', 'final_pay', 'closed'];
+  const pay = async () => {
+    const r = (await admin(`/api/repairs/${id}`)).data;
+    const res = await admin(`/api/repairs/${id}/pay`, 'POST', { account_id: cash.id, amount: +(r.pay_target - r.paid).toFixed(2) });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+  };
+  const from = (await admin(`/api/repairs/${id}`)).data.status;
+  for (const step of path.slice(path.indexOf(from) + 1, path.indexOf(target) + 1)) {
+    let r;
+    if (step === 'check') r = await act(admin, id, 'send_check', { master_id: m1 });
+    if (step === 'review') r = await act(master, id, 'submit_diagnosis', { diagnosis: 'Люфт стойки', items: [{ kind: 'work', name: 'Замена стойки', price: 250 }, { kind: 'part', name: 'Стойка', quantity: 2, price: 200, cost: 120 }] });
+    if (step === 'prepay') {
+      assert.equal((await admin(`/api/repairs/${id}/contract`, 'POST', { signature: PNG })).status, 201);
+      r = await act(admin, id, 'agree', { prepay: 300 });
+    }
+    if (step === 'repair') { await pay(); r = await admin(`/api/repairs/${id}`); }
+    if (step === 'parts') r = await act(master, id, 'request_parts', { items: [{ kind: 'part', name: 'Пыльник', quantity: 1, price: 100 }] });
+    if (step === 'extra_pay') r = await act(admin, id, 'agree_parts', { amount: 100 });
+    if (step === 'done') {
+      if (path.indexOf(target) >= path.indexOf('done')) { await pay(); }
+      r = await act(master, id, 'finish');
+    }
+    if (step === 'final_pay') r = await act(admin, id, 'to_payment');
+    if (step === 'closed') { await pay(); r = await admin(`/api/repairs/${id}`); }
+    assert.ok(r.status < 300, `${step}: ${JSON.stringify(r.data)}`);
+    assert.equal(r.data.status, step, `ожидали ${step}`);
+  }
+}
+
+test('вход и роли: каждый видит только свои разделы', async () => {
+  const { call, as, anon, close } = await start();
   try {
-    assert.equal((await anon('/api/auth/setup', 'POST', { full_name: 'X', login: 'xxx', password: '1234' })).status, 409);
     assert.equal((await anon('/api/auth/login', 'POST', { login: 'boss', password: 'wrong' })).status, 401);
-    const me = await as('boss', 'secret');
-    assert.equal((await me('/api/auth/state')).data.user.role, 'director');
-    assert.equal((await me('/api/auth/logout', 'POST', {})).status, 204);
-    assert.equal((await me('/api/repairs')).status, 401);
-    assert.equal((await call('/api/users')).data.length, 1);
+    const t = await team(call, as);
+    // мастер: только свои машины
+    assert.equal((await t.master('/api/clients')).status, 403);
+    assert.equal((await t.master('/api/cash')).status, 403);
+    // администратор: заявки, клиенты, касса; без отчётов и зарплаты
+    assert.equal((await t.admin('/api/clients')).status, 200);
+    assert.equal((await t.admin('/api/cash')).status, 200);
+    assert.equal((await t.admin('/api/reports')).status, 403);
+    assert.equal((await t.admin('/api/employees')).status, 403);
+    // бухгалтер: касса, счета, отчёты, зарплата; заявки только смотрит
+    assert.equal((await t.buh('/api/reports')).status, 200);
+    assert.equal((await t.buh('/api/employees')).status, 200);
+    assert.equal((await t.buh('/api/repairs')).status, 200);
+    assert.equal((await newRepair(t.buh)).status, 403);
+    assert.equal((await t.buh('/api/users')).status, 403);
+    // логин мастера нельзя создать без карточки сотрудника
+    assert.equal((await call('/api/users', 'POST', { login: 'mx', full_name: 'X', role: 'master', password: '1234' })).status, 400);
   } finally { close(); }
 });
 
-test('полный путь заявки: осмотр, предоплата, запчасти с доплатой, оплата остатка, выдача', async () => {
+test('полный путь заявки: Новый → … → Выдано, суммы и отчёты сходятся', async () => {
   const { call, as, close } = await start();
   try {
-    const { admin, master, kassa, master2, masterId } = await team(call, as);
-    const created = await newRepair(admin, masterId);
+    const t = await team(call, as);
+    const created = await newRepair(t.admin);
     assert.equal(created.status, 201);
     const id = created.data.id;
-    assert.equal(created.data.status, 'check');
-
-    // мастер видит машину, но не видит клиента
-    const mine = (await master('/api/repairs')).data;
+    assert.equal(created.data.status, 'new');
+    assert.equal(created.data.master_id, null);
+    // в Диагностику без мастера нельзя
+    assert.equal((await act(t.admin, id, 'send_check', {})).status, 400);
+    await driveTo(t, id, 'check');
+    // мастер видит машину без данных клиента; чужой мастер не видит
+    const mine = (await t.master('/api/repairs')).data;
     assert.equal(mine.length, 1);
-    assert.equal(mine[0].car.vin, 'LB37622Z4PX012345');
     assert.equal(JSON.stringify(mine[0]).includes('Рахимов'), false);
-    assert.equal(JSON.stringify(mine[0]).includes('555'), false);
-    assert.equal((await master('/api/clients')).status, 403);
-    assert.equal((await master2(`/api/repairs/${id}`)).status, 403); // чужая машина
-    assert.equal((await master2(`/api/repairs/${id}/action`, 'POST', { action: 'submit_diagnosis', diagnosis: 'x', items: [{ name: 'a', price: 1 }] })).status, 403);
-    assert.equal((await master('/api/me/tasks')).data.count, 1);
-
-    // осмотр без строк не принимается
-    assert.equal((await master(`/api/repairs/${id}/action`, 'POST', { action: 'submit_diagnosis', diagnosis: 'Стойка стабилизатора', items: [] })).status, 400);
-    const diag = await master(`/api/repairs/${id}/action`, 'POST', { action: 'submit_diagnosis', diagnosis: 'Люфт стойки стабилизатора',
-      items: [{ kind: 'work', name: 'Замена стойки', price: 250 }, { kind: 'part', name: 'Стойка стабилизатора', quantity: 1, price: 420 }] });
-    assert.equal(diag.status, 200);
-    assert.equal(diag.data.status, 'review');
-    assert.equal((await admin('/api/me/tasks')).data.items.some((t) => t.id === id), true);
-
-    // админ: клиент согласен, предоплата 300; договор подписан
-    assert.equal((await admin(`/api/repairs/${id}/action`, 'POST', { action: 'agree', prepay: 1000 })).status, 400); // больше суммы
-    const agreed = await admin(`/api/repairs/${id}/action`, 'POST', { action: 'agree', prepay: 300 });
-    assert.equal(agreed.data.status, 'prepay');
-    const draft = (await admin(`/api/repairs/${id}/contract`)).data.draft;
-    assert.match(draft, /Рахимов Фарход/);
-    assert.match(draft, /LB37622Z4PX012345/);
-    assert.match(draft, /Предоплата: 300/);
-    assert.equal((await admin(`/api/repairs/${id}/contract`, 'POST', { signature: 'nope' })).status, 400);
-    assert.equal((await admin(`/api/repairs/${id}/contract`, 'POST', { signature: PNG })).status, 201);
-
-    // касса: видит заявку к оплате, принимает предоплату; заявка уходит в ремонт
-    const accounts = (await kassa('/api/accounts')).data;
-    const cashAcc = accounts.find((a) => a.kind === 'cash');
-    const queue = (await kassa('/api/repairs')).data;
-    assert.equal(queue.length, 1);
-    assert.equal(queue[0].due, 300);
-    assert.equal(JSON.stringify(queue[0]).includes('A1234567'), false); // паспорт кассиру не нужен
-    assert.equal((await admin(`/api/repairs/${id}/pay`, 'POST', { account_id: cashAcc.id, amount: 300 })).status, 403);
-    const paid1 = await kassa(`/api/repairs/${id}/pay`, 'POST', { account_id: cashAcc.id, amount: 300 });
-    assert.equal(paid1.status, 201);
-    assert.equal(paid1.data.status, 'repair');
-    assert.match(paid1.data.receipt.number, /^ПКО-/);
-
-    // мастер: нужна запчасть → админ согласует доплату → касса
-    const parts = await master(`/api/repairs/${id}/action`, 'POST', { action: 'request_parts', note: 'Сгнила втулка', items: [{ name: 'Втулка стабилизатора', price: 80, quantity: 2 }] });
-    assert.equal(parts.data.status, 'parts');
-    let full = (await admin(`/api/repairs/${id}`)).data;
-    assert.equal(full.total, 670);
-    assert.equal(full.pending_total, 160);
-    const ap = await admin(`/api/repairs/${id}/action`, 'POST', { action: 'agree_parts' });
-    assert.equal(ap.data.status, 'extra_pay');
-    assert.equal(ap.data.due, 160);
-    assert.equal((await kassa(`/api/repairs/${id}/pay`, 'POST', { account_id: cashAcc.id, amount: 100 })).data.status, 'extra_pay'); // частично
-    assert.equal((await kassa(`/api/repairs/${id}/pay`, 'POST', { account_id: cashAcc.id, amount: 60 })).data.status, 'repair');
-
-    // ремонт готов → оплата остатка → завершено → выдача
-    assert.equal((await master(`/api/repairs/${id}/action`, 'POST', { action: 'finish' })).data.status, 'done');
-    assert.equal((await master(`/api/repairs/${id}/action`, 'POST', { action: 'to_payment' })).status, 403);
-    const fp = await admin(`/api/repairs/${id}/action`, 'POST', { action: 'to_payment' });
-    assert.equal(fp.data.status, 'final_pay');
-    assert.equal(fp.data.due, 830 - 460);
-    assert.equal((await kassa(`/api/repairs/${id}/pay`, 'POST', { account_id: cashAcc.id, amount: 1000 })).status, 400); // больше остатка
-    const last = await kassa(`/api/repairs/${id}/pay`, 'POST', { account_id: cashAcc.id, amount: 370 });
-    assert.equal(last.data.status, 'closed');
-    assert.equal(last.data.receipt.left, 0);
-    assert.equal((await admin(`/api/repairs/${id}/action`, 'POST', { action: 'issue' })).data.status, 'issued');
-    full = (await admin(`/api/repairs/${id}`)).data;
-    assert.equal(full.paid, 830);
-    assert.equal(full.payments.length, 4);
-    assert.equal(full.contract.number, String(id));
-    assert.deepEqual(full.log.map((l) => l.to_status).filter((s, i, a) => s !== a[i - 1]),
-      ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'repair', 'done', 'final_pay', 'closed', 'issued']);
-
-    // оплату по заявке нельзя исправить в кассе; кассир не может удалить
-    const entry = (await kassa('/api/cash')).data.find((e) => e.repair_id === id);
-    assert.equal((await kassa(`/api/cash/${entry.id}`, 'PUT', { ...entry, amount: 1 })).status, 409);
-    assert.equal((await kassa(`/api/cash/${entry.id}`, 'DELETE')).status, 403);
-
-    // отчёты: выручка признана при завершении, деньги в кассе, долга и аванса нет
-    const rep = (await call(`/api/reports?from=${today().slice(0, 8)}01&to=${today()}`)).data;
-    assert.equal(rep.pnl.revenue, 830);
-    assert.deepEqual(rep.pnl.revenue_by_product.map((l) => l.name).sort(), ['Ремонт: запчасти', 'Ремонт: работы']);
-    assert.equal(rep.cashflow.inflows.find((l) => l.name === 'Оплаты клиентов за ремонт').amount, 830);
-    assert.equal(rep.balance.receivable, 0);
-    assert.equal(rep.balance.advances, 0);
+    assert.equal((await t.master2(`/api/repairs/${id}`)).status, 403);
+    // количество в накладной ≥ 1
+    assert.equal((await act(t.master, id, 'submit_diagnosis', { diagnosis: 'x', items: [{ kind: 'part', name: 'a', quantity: 0, price: 10 }] })).status, 400);
+    await driveTo(t, id, 'review'); // мастер: Диагностика → Запрос
+    // предоплата больше суммы — нельзя
+    assert.equal((await act(t.admin, id, 'agree', { prepay: 5000 })).status, 400);
+    await driveTo(t, id, 'closed');
+    const r = (await t.admin(`/api/repairs/${id}`)).data;
+    assert.equal(r.total, 750);
+    assert.equal(r.paid, 750);
+    // описание ПКО содержит машину и госномер
+    const cash = (await t.admin('/api/cash')).data.filter((e) => e.repair_id === id);
+    assert.equal(cash.length, 3);
+    assert.ok(cash.every((e) => /Zeekr 001.*AB 01/.test(e.description)), cash.map((e) => e.description).join(' | '));
+    // выдача: акт без автопечати — статус Выдано
+    const issued = await act(t.admin, id, 'issue');
+    assert.equal(issued.data.status, 'issued');
+    // отчёты: себестоимость = закупка проданных запчастей, валовая прибыль не 100%
+    const rep = await reports(call);
+    assert.equal(rep.pnl.cogs, 240);
+    assert.ok(rep.pnl.gross < rep.pnl.revenue);
     assert.equal(rep.cashflow.reconciliation.diff, 0);
   } finally { close(); }
 });
 
-test('отказ, отказ от запчасти, предоплата как аванс в балансе, права ролей', async () => {
+test('нельзя принять оплату и начать ремонт без подписанного договора', async () => {
   const { call, as, close } = await start();
   try {
-    const { admin, master, kassa, masterId } = await team(call, as);
-    const id = (await newRepair(admin, masterId)).data.id;
-    // повторная заявка на ту же машину, пока открыта первая
-    const client = (await admin('/api/clients?q=0457')).data[0];
-    assert.equal(client.cars.length, 1);
-    assert.equal((await admin('/api/repairs', 'POST', { client_id: client.id, car_id: client.cars[0].id, complaint: 'x' })).status, 409);
-    // отказ без причины нельзя
-    await master(`/api/repairs/${id}/action`, 'POST', { action: 'submit_diagnosis', diagnosis: 'Батарея', items: [{ name: 'Диагностика батареи', price: 500 }] });
-    assert.equal((await admin(`/api/repairs/${id}/action`, 'POST', { action: 'refuse' })).status, 400);
-    const ref = await admin(`/api/repairs/${id}/action`, 'POST', { action: 'refuse', reason: 'Дорого' });
-    assert.equal(ref.data.status, 'refused');
-    assert.equal(ref.data.refusal_reason, 'Дорого');
-    assert.equal((await master('/api/repairs')).data.length, 0);
-
-    // вторая заявка на ту же машину возможна после отказа; без предоплаты сразу ремонт
-    const id2 = (await admin('/api/repairs', 'POST', { client_id: client.id, car_id: client.cars[0].id, complaint: 'Не заряжается', master_id: masterId })).data.id;
-    await master(`/api/repairs/${id2}/action`, 'POST', { action: 'submit_diagnosis', diagnosis: 'OBC', items: [{ name: 'Ремонт OBC', price: 1000 }] });
-    assert.equal((await admin(`/api/repairs/${id2}/action`, 'POST', { action: 'agree', prepay: 0 })).data.status, 'repair');
-    await master(`/api/repairs/${id2}/action`, 'POST', { action: 'request_parts', items: [{ name: 'Плата OBC', price: 2000 }] });
-    const dec = await admin(`/api/repairs/${id2}/action`, 'POST', { action: 'decline_parts' });
-    assert.equal(dec.data.status, 'repair');
-    assert.equal(dec.data.items.length, 1);
-    assert.equal(dec.data.total, 1000);
-
-    // третья машина: предоплата принята, ремонт идёт → в балансе это аванс клиента
-    const id3 = (await admin('/api/repairs', 'POST', { client: { last_name: 'Каримова', first_name: 'Нилуфар', phone: '935551111' },
-      car: { brand: 'BYD', model: 'Song Plus', plate: '0912 BC 01' }, complaint: 'Скрип', master_id: masterId })).data.id;
-    await master(`/api/repairs/${id3}/action`, 'POST', { action: 'submit_diagnosis', diagnosis: 'Тормоза', items: [{ name: 'Колодки', kind: 'part', price: 600 }] });
-    await admin(`/api/repairs/${id3}/action`, 'POST', { action: 'agree', prepay: 400 });
-    const acc = (await kassa('/api/accounts')).data.find((a) => a.kind === 'cash');
-    await kassa(`/api/repairs/${id3}/pay`, 'POST', { account_id: acc.id, amount: 400 });
-    const bal = (await call(`/api/reports?from=${today()}&to=${today()}`)).data.balance;
-    assert.equal(bal.advances, 400);
-    assert.equal(bal.receivable, 0);
-
-    // права
-    assert.equal((await kassa('/api/clients')).status, 403);
-    assert.equal((await admin('/api/cash')).status, 403);
-    assert.equal((await admin('/api/users')).status, 403);
-    assert.equal((await kassa('/api/reports')).status, 403);
-    assert.equal((await master(`/api/repairs/${id2}/action`, 'POST', { action: 'refuse', reason: 'x' })).status, 403);
-    assert.equal((await kassa(`/api/repairs/${id2}`)).status, 403);
+    const t = await team(call, as);
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'review');
+    // без предоплаты сразу в ремонт — нужен договор
+    const noPrepay = await act(t.admin, id, 'agree', { prepay: 0 });
+    assert.equal(noPrepay.status, 409);
+    assert.match(noPrepay.data.error, /Сначала подпишите договор/);
+    // с предоплатой статус «Предоплата», но касса деньги не примет
+    assert.equal((await act(t.admin, id, 'agree', { prepay: 200 })).data.status, 'prepay');
+    const pay = await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 200 });
+    assert.equal(pay.status, 409);
+    assert.match(pay.data.error, /Сначала подпишите договор/);
+    // подпись обязательна
+    assert.equal((await t.admin(`/api/repairs/${id}/contract`, 'POST', { signature: 'nope' })).status, 400);
+    assert.equal((await t.admin(`/api/repairs/${id}/contract`, 'POST', { signature: PNG })).status, 201);
+    assert.equal((await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 200 })).status, 201);
+    // повторная оплата сверх остатка — нельзя
+    assert.equal((await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 10000 })).status, 409);
   } finally { close(); }
 });
 
-test('SMS: без шлюза записывается в журнал как не отправленное; шаблоны подставляют данные', async () => {
+test('отказ возможен на каждом этапе до Завершено; причина обязательна; возврат или удержание', async () => {
   const { call, as, close } = await start();
   try {
-    const { admin, masterId } = await team(call, as);
-    const id = (await newRepair(admin, masterId)).data.id;
-    const t = (await admin(`/api/repairs/${id}/sms-text?template=accepted`)).data.text;
-    assert.match(t, /Zeekr 001/);
-    assert.match(t, new RegExp(`№${id}`));
-    const r = await admin('/api/sms', 'POST', { repair_id: id, text: t });
-    assert.equal(r.data.status, 'not_configured');
-    const log = (await admin('/api/sms')).data;
-    assert.equal(log[0].phone, '992905551234');
-    assert.equal((await call('/api/settings', 'PUT', { sms_mode: 'http', sms_url: 'ftp://x' })).status, 400);
-    assert.equal((await call('/api/settings', 'PUT', { company_name: 'EcoCars Душанбе', prepay_percent: 30 })).data.prepay_percent, 30);
-    assert.equal((await admin('/api/settings')).status, 403);
+    const t = await team(call, as);
+    await fund(call, t.cash, 10000);
+    for (const stage of ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'done', 'final_pay']) {
+      const id = (await newRepair(t.admin)).data.id;
+      await driveTo(t, id, stage);
+      assert.equal((await act(t.admin, id, 'refuse', {})).status, 400, `${stage}: без причины`);
+      const r = (await t.admin(`/api/repairs/${id}`)).data;
+      const refund = r.paid > 0 ? +(r.paid / 2).toFixed(2) : 0;
+      const res = await act(t.admin, id, 'refuse', { reason: `Дорого (${stage})`, refund, account_id: t.cash.id });
+      assert.equal(res.status, 200, `${stage}: ${JSON.stringify(res.data)}`);
+      assert.equal(res.data.status, 'refused');
+      assert.equal(res.data.kept_amount, +(r.paid - refund).toFixed(2));
+      if (refund) {
+        const rko = (await t.admin('/api/cash')).data.find((e) => e.repair_id === id && e.kind === 'expense');
+        assert.equal(rko.category, 'Возврат клиенту');
+        assert.equal(rko.amount, refund);
+      }
+    }
+    // после Завершено отказ невозможен
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'closed');
+    assert.equal((await act(t.admin, id, 'refuse', { reason: 'x' })).status, 409);
+    // отчёты сходятся, возвраты не расход ОПиУ
+    const rep = await reports(call);
+    assert.equal(rep.cashflow.reconciliation.diff, 0);
+    assert.equal(rep.pnl.opex.some((x) => /Возврат/.test(x.name)), false);
   } finally { close(); }
 });
 
-test('клиенты: VIN проверяется, поиск по телефону, удаление с заявками запрещено', async () => {
+test('запчасть: клиент привезёт сам — без доплаты, «получена» → Ремонт', async () => {
   const { call, as, close } = await start();
   try {
-    const { admin, masterId } = await team(call, as);
-    assert.equal((await admin('/api/clients', 'POST', { last_name: 'А', first_name: 'Б', phone: '1', car: { brand: 'Tesla', vin: 'SHORT' } })).status, 400);
-    const id = (await newRepair(admin, masterId)).data.client.id;
-    assert.equal((await admin('/api/clients?q=555 12')).data.length, 1);
-    assert.equal((await admin('/api/clients?q=zeekr-нет')).data.length, 0);
-    assert.equal((await admin(`/api/clients/${id}`, 'DELETE')).status, 409);
-    assert.equal((await admin('/api/clients', 'POST', { last_name: 'В', first_name: 'Г', phone: '2', car: { brand: 'Zeekr', vin: 'LB37622Z4PX012345' } })).status, 409);
+    const t = await team(call, as);
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'parts');
+    const r1 = await act(t.admin, id, 'parts_client');
+    assert.equal(r1.data.status, 'parts');
+    assert.equal(r1.data.parts_mode, 'client');
+    const back = await act(t.master, id, 'parts_received');
+    assert.equal(back.data.status, 'repair');
+    assert.equal((await t.admin(`/api/repairs/${id}`)).data.total, 650); // запчасть клиента бесплатно
   } finally { close(); }
 });
 
-test('доступ по галочкам: главный админ отмечает разделы каждому сотруднику', async () => {
+test('директор ставит любой статус вручную: причина обязательна, в истории', async () => {
   const { call, as, close } = await start();
   try {
-    const { admin, master, kassa, masterId } = await team(call, as);
-    // по умолчанию мастер не видит кассу, администратор не видит бухгалтерию
-    assert.equal((await master('/api/cash')).status, 403);
-    assert.equal((await admin('/api/reports?from=2026-01-01&to=2026-12-31')).status, 403);
-    const users = (await call('/api/users')).data;
-    const id = (login) => users.find((u) => u.login === login).id;
-    assert.deepEqual(users.find((u) => u.login === 'kassa').sections, ['topay', 'cash']);
-    // администратору открыли кассу и бухгалтерию
-    assert.equal((await call(`/api/users/${id('admin')}`, 'PUT', { sections: ['repairs', 'clients', 'sms', 'cash', 'reports'] })).status, 200);
-    const admin2 = await as('admin', '1234');
-    assert.equal((await admin2('/api/cash')).status, 200);
-    assert.equal((await admin2('/api/auth/state')).data.user.sections.includes('reports'), true);
-    // кассиру закрыли кассу: остался только приём оплаты, банки ему не видны
-    await call(`/api/users/${id('kassa')}`, 'PUT', { sections: ['topay'] });
-    // мастеру дали ещё и кассу, но данные клиента в заявке он всё равно не видит
-    await call(`/api/users/${id('master')}`, 'PUT', { sections: ['master', 'cash'] });
-    const master2 = await as('master', '1234');
-    assert.equal((await master2('/api/cash')).status, 200);
-    const r = (await newRepair(admin2, masterId)).data;
-    const seen = (await master2(`/api/repairs/${r.id}`)).data;
-    assert.equal(seen.client, undefined);
-    assert.equal((await master2('/api/clients')).status, 403);
-    // пустой список разделов не сохраняется, сотрудник не может открыть себе доступы
-    assert.equal((await call(`/api/users/${id('kassa')}`, 'PUT', { sections: [] })).status, 400);
-    assert.equal((await admin2(`/api/users/${id('admin')}`, 'PUT', { sections: ['access'] })).status, 403);
-    // мастера по-прежнему в списке мастеров
-    assert.ok((await call('/api/service/meta')).data.masters.some((m) => m.id === masterId));
-    void kassa;
+    const t = await team(call, as);
+    const id = (await newRepair(t.admin)).data.id;
+    assert.equal((await act(call, id, 'set_status', { status: 'review' })).status, 400); // нет причины
+    assert.equal((await act(call, id, 'set_status', { status: 'check', reason: 'тест' })).status, 400); // Диагностика без мастера
+    assert.equal((await act(t.admin, id, 'set_status', { status: 'review', reason: 'тест' })).status, 403);
+    const ok = await act(call, id, 'set_status', { status: 'check', master_id: t.m1, reason: 'Ошибся кнопкой' });
+    assert.equal(ok.status, 200);
+    assert.ok(ok.data.log.some((l) => /Ошибся кнопкой/.test(l.note)));
   } finally { close(); }
+});
+
+test('дубликат клиента по телефону, VIN или госномеру; паспорт обязателен', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    const first = await t.admin('/api/repairs', 'POST', { client: { last_name: 'Иванов', first_name: 'Иван', phone: '+992 93 111 22 33', passport: 'B7654321', passport_issued: 'ОВД' },
+      car: { brand: 'BYD', model: 'Han', year: 2023, vin: 'LGXCE4CB1P0123456', plate: '1111 AA 01' }, complaint: 'Не заряжается' });
+    assert.equal(first.status, 201);
+    // без паспорта нельзя
+    const noPass = await t.admin('/api/repairs', 'POST', { client: { last_name: 'Петров', first_name: 'Пётр', phone: '+992 93 999 88 77' }, car: { brand: 'BYD', model: 'Han' }, complaint: 'x' });
+    assert.equal(noPass.status, 400);
+    // тот же телефон в другом формате
+    const dupPhone = await t.admin('/api/repairs', 'POST', { client: { last_name: 'Иванов', first_name: 'И', phone: '931112233', passport: 'X', passport_issued: 'Y' }, car: { brand: 'BYD', model: 'Tang' }, complaint: 'x' });
+    assert.equal(dupPhone.status, 409);
+    assert.equal(dupPhone.data.code, 'duplicate');
+    assert.equal(dupPhone.data.extra.matches.length, 1);
+    // тот же VIN
+    const dupVin = await t.admin('/api/clients', 'POST', { last_name: 'Сидоров', first_name: 'С', phone: '+992 93 000 00 01' });
+    assert.equal(dupVin.status, 201);
+    const car = await t.admin(`/api/clients/${dupVin.data.id}/cars`, 'POST', { brand: 'BYD', model: 'Han', vin: 'LGXCE4CB1P0123456' });
+    assert.equal(car.status, 409);
+    // неверный телефон
+    assert.equal((await t.admin('/api/clients', 'POST', { last_name: 'А', first_name: 'Б', phone: '12345' })).status, 400);
+    // поиск дубликатов
+    const chk = await t.admin('/api/clients/check', 'POST', { phone: '+992931112233' });
+    assert.equal(chk.data.matches.length, 1);
+  } finally { close(); }
+});
+
+test('зарплата: дважды за период нельзя, аванс вычитается, дни ≤ рабочих, начисление в балансе', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    await fund(call, t.cash, 10000);
+    const e = t.ids.m1;
+    const base = { period_from: '2026-11-01', period_to: '2026-11-30', paid_at: '2026-11-30' };
+    // аванс
+    assert.equal((await t.buh(`/api/employees/${e}/payments`, 'POST', { kind: 'advance', ...base, paid_at: today(), amount: 1000, account_id: t.cash.id })).status, 201);
+    // дней больше рабочих
+    assert.equal((await t.buh(`/api/employees/${e}/payments`, 'POST', { kind: 'salary', ...base, days: 31, amount: 3100 })).status, 400);
+    // сумма вручную без примечания
+    const manual = await t.buh(`/api/employees/${e}/payments`, 'POST', { kind: 'salary', ...base, days: 26, amount: 3000 });
+    assert.equal(manual.status, 400);
+    assert.equal(manual.data.code, 'note');
+    // начисление по дням
+    const acc = await t.buh(`/api/employees/${e}/payments`, 'POST', { kind: 'salary', ...base, days: 26, amount: 2600 });
+    assert.equal(acc.status, 201);
+    // повтор за пересекающийся период
+    const dup = await t.buh(`/api/employees/${e}/payments`, 'POST', { kind: 'salary', period_from: '2026-11-15', period_to: '2026-12-10', paid_at: '2026-12-10', days: 5, amount: 500 });
+    assert.equal(dup.status, 409);
+    assert.equal(dup.data.code, 'duplicate');
+    // долг по зарплате = 2600 − 1000 аванс
+    let rep = await reports(call);
+    assert.equal(rep.balance.salary_payable, 1600);
+    assert.ok(rep.pnl.opex.some((x) => x.payroll && x.amount === 2600) || rep.pnl.payroll >= 2600);
+    // выплата остатка
+    const emp = (await t.buh(`/api/employees/${e}`)).data;
+    const sal = emp.payments.find((p) => p.kind === 'salary');
+    assert.equal((await t.buh(`/api/employee-payments/${sal.id}/pay`, 'POST', { account_id: t.cash.id, paid_at: today() })).status, 200);
+    rep = await reports(call);
+    assert.equal(rep.balance.salary_payable, 0);
+    assert.equal(rep.cashflow.reconciliation.diff, 0);
+  } finally { close(); }
+});
+
+test('отпуск сверх остатка: бухгалтер не может, директор — только с подтверждением', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    const e = t.ids.m2;
+    const body = { kind: 'annual', start_date: '2026-12-01', end_date: '2026-12-28' };
+    const r1 = await t.buh(`/api/employees/${e}/vacations`, 'POST', body);
+    assert.equal(r1.status, 403);
+    assert.equal(r1.data.code, 'vacation_over');
+    assert.equal((await call(`/api/employees/${e}/vacations`, 'POST', body)).status, 409);
+    const ok = await call(`/api/employees/${e}/vacations`, 'POST', { ...body, confirm_over: true });
+    assert.equal(ok.status, 201);
+    assert.ok(ok.data.vacations.some((v) => /Сверх остатка/.test(v.note)));
+    // в пределах остатка — можно
+    assert.equal((await t.buh(`/api/employees/${t.ids.m1}/vacations`, 'POST', { kind: 'annual', start_date: '2026-12-01', end_date: '2026-12-02' })).status, 201);
+  } finally { close(); }
+});
+
+test('касса: вклад учредителя в капитал, нумерация без дыр, расход с пустого счёта, задним числом, закрытие периода', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    assert.equal((await fund(t.admin, t.cash, 5000)).data.number, 'ПКО-0001');
+    // расход больше остатка — только с «всё равно провести»
+    const big = { kind: 'expense', entry_date: today(), category: 'Аренда', account_id: t.cash.id, responsible: 'М', amount: 6000 };
+    const r1 = await t.admin('/api/cash', 'POST', big);
+    assert.equal(r1.status, 409);
+    assert.equal(r1.data.code, 'balance');
+    // задним числом — предупреждение
+    const old = { kind: 'income', entry_date: shift(today(), -40), category: 'Прочий доход', account_id: t.cash.id, responsible: 'М', amount: 10 };
+    const r2 = await t.admin('/api/cash', 'POST', old);
+    assert.equal(r2.status, 409);
+    assert.equal(r2.data.code, 'backdate');
+    const r3 = await t.admin('/api/cash', 'POST', { ...old, backdate_ok: true });
+    assert.equal(r3.data.number, 'ПКО-0002');
+    // удаление не последнего ордера — аннулирование, номер не переиспользуется
+    const p1 = (await t.admin('/api/cash')).data.find((e) => e.number === 'ПКО-0001');
+    await t.admin(`/api/cash/${p1.id}`, 'DELETE');
+    const r4 = await fund(t.admin, t.cash, 100);
+    assert.equal(r4.data.number, 'ПКО-0003');
+    // дивиденды и возврат — не расходы ОПиУ; капитал = вклады
+    await t.admin('/api/cash', 'POST', { kind: 'expense', entry_date: today(), category: 'Выплата учредителю (дивиденды)', account_id: t.cash.id, responsible: 'Д', amount: 50 });
+    const rep = await reports(call);
+    assert.equal(rep.balance.capital, 100);
+    assert.equal(rep.balance.dividends, 50);
+    assert.equal(rep.pnl.opex.length, 0);
+    // закрытие периода: правка закрытого месяца только у директора
+    const month = shift(today(), -40).slice(0, 7);
+    assert.equal((await t.buh('/api/periods/close', 'POST', { month })).status, 200);
+    assert.equal((await t.admin('/api/cash', 'POST', { ...old, backdate_ok: true })).status, 403);
+    assert.equal((await call('/api/cash', 'POST', { ...old, backdate_ok: true })).status, 201);
+  } finally { close(); }
+});
+
+test('баланс: активы = пассивы после смешанных операций (заявки, отказы, зарплата, запчасти, дивиденды)', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    await fund(call, t.cash, 20000);
+    for (const stage of ['closed', 'final_pay', 'extra_pay', 'prepay', 'review']) await driveTo(t, (await newRepair(t.admin)).data.id, stage);
+    const ref = (await newRepair(t.admin)).data.id;
+    await driveTo(t, ref, 'repair');
+    await act(t.admin, ref, 'refuse', { reason: 'Передумал', refund: 100, account_id: t.cash.id });
+    await call('/api/cash', 'POST', { kind: 'expense', entry_date: today(), category: 'Закупка запчастей', account_id: t.cash.id, responsible: 'Д', amount: 900 });
+    await call('/api/cash', 'POST', { kind: 'expense', entry_date: today(), category: 'Аренда', account_id: t.cash.id, responsible: 'Д', amount: 1500 });
+    await call('/api/cash', 'POST', { kind: 'expense', entry_date: today(), category: 'Выплата учредителю (дивиденды)', account_id: t.cash.id, responsible: 'Д', amount: 300 });
+    await t.buh(`/api/employees/${t.ids.m1}/payments`, 'POST', { kind: 'salary', period_from: '2026-11-01', period_to: '2026-11-30', paid_at: '2026-11-30', days: 26, amount: 2600 });
+    const b = (await reports(call)).balance;
+    assert.equal(b.opening_equity, 0, 'нет необъяснённого «начального капитала»');
+    const passive = b.liabilities_total + b.capital + b.retained_earnings - b.dividends + b.fx_total;
+    assert.ok(Math.abs(b.assets_total - passive) < 0.01, `активы ${b.assets_total} ≠ пассивы ${passive}`);
+    assert.equal(b.capital, 20000);
+    assert.ok(b.advances > 0, 'авансы клиентов в обязательствах');
+    assert.equal(b.salary_payable, 2600);
+    const rep = await reports(call);
+    assert.equal(rep.cashflow.reconciliation.diff, 0);
+    assert.equal(rep.links.cash_matches, true);
+  } finally { close(); }
+});
+
+test('дашборд: «Нужно действие», бейдж и «ждут администратора» из одной функции; «застряли» по всем активным', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    const a = (await newRepair(t.admin)).data.id; // Новый — ждёт админа
+    const b = (await newRepair(t.admin)).data.id;
+    await driveTo(t, b, 'check'); // Диагностика — ждёт мастера
+    const list = (await t.admin('/api/repairs')).data;
+    const tasks = (await t.admin('/api/me/tasks')).data;
+    const flagged = list.filter((r) => r.needs_action).map((r) => r.id);
+    assert.deepEqual(flagged, [a]);
+    assert.equal(tasks.count, flagged.length);
+    const meta = (await t.admin('/api/service/meta')).data;
+    assert.ok(meta.statuses.every((s) => typeof s.needs_office === 'boolean'));
+  } finally { close(); }
+});
+
+test('миграция: ПКО-0001 «Взнос в кассу на старт» уходит в капитал; Диагностика без мастера → Новый', async () => {
+  const { openDb } = await import('../db.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'eco-'));
+  try {
+    const file = join(dir, 'old.db');
+    let db = openDb(file);
+    const acc = db.prepare("SELECT id FROM accounts WHERE kind = 'cash' LIMIT 1").get().id;
+    db.prepare("INSERT INTO cash_entries (kind, number, entry_date, category, description, counterparty, responsible, method, account_id, rate, amount, amount_tjs) VALUES ('income', 'ПКО-0001', '2026-11-01', 'Прочий приход', 'Взнос в кассу на старт', '', 'Директор', 'cash', ?, 1, 5000, 5000)").run(acc);
+    const cl = Number(db.prepare("INSERT INTO clients (last_name, first_name, phone) VALUES ('А', 'Б', '992900000000')").run().lastInsertRowid);
+    const car = Number(db.prepare("INSERT INTO cars (client_id, brand) VALUES (?, 'BYD')").run(cl).lastInsertRowid);
+    const rid = Number(db.prepare("INSERT INTO repairs (client_id, car_id, complaint, status, status_at, created_at) VALUES (?, ?, 'x', 'check', '2026-11-01T10:00', '2026-11-01T10:00')").run(cl, car).lastInsertRowid);
+    db.close();
+    db = openDb(file);
+    assert.equal(db.prepare("SELECT category FROM cash_entries WHERE number = 'ПКО-0001'").get().category, 'Вклад учредителя / уставный капитал');
+    assert.equal(db.prepare('SELECT status FROM repairs WHERE id = ?').get(rid).status, 'new');
+    assert.equal(db.prepare('SELECT phone FROM clients WHERE id = ?').get(cl).phone, '+992 90 000 00 00');
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

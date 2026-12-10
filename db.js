@@ -20,17 +20,26 @@ export const ORDER_STATUSES = {
 export const CASH_METHODS = {
   cash: 'Наличные', amonatbonk: 'Амонатбонк', dci: 'ДСИ', alif: 'Алиф', eskhata: 'Эсхата', other: 'Другое',
 };
+// Особые статьи кассы: они не доход и не расход в ОПиУ.
+export const CAT = {
+  founderIn: 'Вклад учредителя / уставный капитал', // в капитал
+  dividends: 'Выплата учредителю (дивиденды)', // из прибыли прошлых периодов
+  refund: 'Возврат клиенту', // возврат оплаты по заявке
+  parts: 'Закупка запчастей', // на склад запчастей, в расходы — через себестоимость проданного
+  asset: 'Покупка основных средств', // в основные средства, в расходы — через амортизацию
+  salary: 'Зарплата', advance: 'Аванс',
+};
 export const CASH_CATEGORIES = {
-  income: ['Предоплата за ремонт', 'Доплата за запчасти', 'Оплата за ремонт', 'Оплата от заказчика', 'Предоплата', 'Возврат', 'Прочий приход'],
-  expense: ['Закупка запчастей', 'Закупка сырья', 'Зарплата', 'Аванс', 'Аренда', 'Коммунальные услуги', 'Транспорт', 'Ремонт и обслуживание', 'Налоги и сборы', 'Покупка основных средств', 'Прочий расход'],
+  income: ['Предоплата за ремонт', 'Доплата за запчасти', 'Оплата за ремонт', CAT.founderIn, 'Прочий приход'],
+  expense: [CAT.parts, CAT.salary, CAT.advance, 'Аренда', 'Коммунальные услуги', 'Транспорт', 'Ремонт и обслуживание', 'Налоги и сборы', CAT.asset, CAT.refund, CAT.dividends, 'Прочий расход'],
 };
 
 // ---------- Автосервис ----------
-// Путь заявки: Новый → Проверка (мастер) → Рассмотрение (админ звонит клиенту) → Предоплата (касса) → Ремонт (мастер)
+// Путь заявки: Новый → Диагностика (мастер) → Запрос (админ звонит клиенту) → Предоплата (касса) → Ремонт (мастер)
 // → [Ждём запчасти (админ) → Доплата (касса) → Ремонт] → Сделано (админ) → Оплата остатка (касса) → Завершено → Выдано.
-// Из «Рассмотрения» и «Ждём запчасти» клиент может отказаться.
+// Отказаться клиент может в любом статусе до «Завершено». Все названия статусов — только здесь.
 export const REPAIR_STATUSES = {
-  new: 'Новый', check: 'Проверка', review: 'Рассмотрение', prepay: 'Предоплата', repair: 'Ремонт',
+  new: 'Новый', check: 'Диагностика', review: 'Запрос', prepay: 'Предоплата', repair: 'Ремонт',
   parts: 'Ждём запчасти', extra_pay: 'Доплата', done: 'Сделано', final_pay: 'Оплата остатка',
   closed: 'Завершено', issued: 'Выдано', refused: 'Отказался',
 };
@@ -39,24 +48,37 @@ export const STATUS_OWNER = {
   new: 'admin', check: 'master', review: 'admin', prepay: 'cashier', repair: 'master', parts: 'admin',
   extra_pay: 'cashier', done: 'admin', final_pay: 'cashier', closed: 'admin', issued: null, refused: null,
 };
+// Заявка ждёт администратора (позвонить, принять оплату, выдать машину). Одна функция для бейджа, вкладки и дашборда.
+export const needsOffice = (status) => ['admin', 'cashier'].includes(STATUS_OWNER[status]);
+// В этих статусах у заявки обязательно есть мастер.
+export const MASTER_REQUIRED = ['check', 'repair', 'parts', 'extra_pay', 'done'];
+// До «Завершено» клиент может отказаться.
+export const REFUSABLE = ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'done', 'final_pay'];
+export const FINAL_STATUSES = ['closed', 'issued', 'refused'];
 // Статусы оплаты в кассе и категория прихода для каждого.
 export const PAY_STATUSES = { prepay: 'Предоплата за ремонт', extra_pay: 'Доплата за запчасти', final_pay: 'Оплата за ремонт' };
-export const ROLES = { director: 'Главный админ', admin: 'Администратор', master: 'Мастер', cashier: 'Кассир' };
-// Разделы CRM. Главный админ видит всё и сам отмечает галочками, какие разделы открыты каждому сотруднику.
+export const ROLES = { director: 'Директор', admin: 'Администратор', master: 'Мастер', accountant: 'Бухгалтер' };
+// Разделы CRM. Что видит сотрудник, задаёт его роль.
 export const SECTIONS = {
   dashboard: 'Дашборд',
   repairs: 'Заявки: создать, вести, звонить клиенту, договор',
+  repairs_view: 'Заявки: только просмотр',
   clients: 'Клиенты',
   sms: 'SMS клиентам',
-  master: 'Работа мастера: только свои машины, без данных клиента',
+  master: 'Работа мастера: свои машины, без данных клиента',
   topay: 'Приём оплаты по заявкам',
-  cash: 'Касса: ПКО, РКО, банки и счета',
-  reports: 'Бухгалтерия: ОПиУ, ДДС, баланс, основные средства',
-  staff: 'Сотрудники, зарплата, работа мастеров',
-  access: 'Доступ в CRM и настройки',
+  cash: 'Касса: ПКО и РКО',
+  accounts: 'Банки, счета и перемещения',
+  reports: 'Бухгалтерия: ОПиУ, ДДС, баланс, основные средства, закрытие периода',
+  staff: 'Сотрудники, зарплата, отпуска, работа мастеров',
+  access: 'Логины, настройки, ручная смена статуса',
 };
-// Что отмечено по умолчанию, когда выбирают должность.
-export const ROLE_SECTIONS = { director: Object.keys(SECTIONS), admin: ['repairs', 'clients', 'sms'], cashier: ['topay', 'cash'], master: ['master'] };
+export const ROLE_SECTIONS = {
+  director: Object.keys(SECTIONS),
+  admin: ['repairs', 'clients', 'sms', 'topay', 'cash'],
+  accountant: ['repairs_view', 'cash', 'accounts', 'reports', 'staff'],
+  master: ['master'],
+};
 
 export const ASSET_CATEGORIES = ['Оборудование', 'Транспорт', 'Компьютеры и техника', 'Мебель и инвентарь', 'Здания и помещения', 'Прочее'];
 
@@ -397,7 +419,58 @@ export function openDb(file = process.env.DB_FILE || 'data/ecocars.db') {
   if (!hasColumn(db, 'users', 'sections')) db.exec('ALTER TABLE users ADD COLUMN sections TEXT');
   if (!hasColumn(db, 'users', 'employee_id')) db.exec('ALTER TABLE users ADD COLUMN employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL');
   if (!hasColumn(db, 'cash_entries', 'repair_id')) db.exec('ALTER TABLE cash_entries ADD COLUMN repair_id INTEGER REFERENCES repairs(id) ON DELETE SET NULL');
+  migrateService(db);
   return db;
+}
+
+// EcoCars, вторая версия: роли, отказ с возвратом, запчасти клиента, себестоимость запчастей, комментарии,
+// начисление зарплаты, аннулирование ордеров. Каждый шаг можно запускать повторно.
+function migrateService(db) {
+  const add = (t, col, def) => { if (!hasColumn(db, t, col)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${col} ${def}`); };
+  add('repairs', 'kept_amount', 'REAL NOT NULL DEFAULT 0');
+  add('repairs', 'parts_mode', "TEXT NOT NULL DEFAULT ''");
+  add('repair_items', 'cost', 'REAL NOT NULL DEFAULT 0');
+  add('repair_items', 'batch', 'INTEGER');
+  add('cash_entries', 'annulled', 'INTEGER NOT NULL DEFAULT 0');
+  add('employee_payments', 'paid_amount', 'REAL');
+  add('employee_payments', 'pay_date', 'TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS repair_comments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repair_id INTEGER NOT NULL REFERENCES repairs(id) ON DELETE CASCADE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      user_name TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL,
+      at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    -- роли: кассира больше нет, его работу (приём оплаты, ПКО и РКО) делает администратор
+    UPDATE users SET role = 'admin' WHERE role = 'cashier';
+    -- старые выплаты сотрудникам считались выплаченными в день записи
+    UPDATE employee_payments SET paid_amount = amount WHERE paid_amount IS NULL;
+    UPDATE employee_payments SET pay_date = paid_at WHERE pay_date IS NULL AND paid_amount > 0;
+    -- взнос учредителя на старт — это капитал, а не прочий доход
+    UPDATE cash_entries SET category = '${CAT.founderIn}' WHERE kind = 'income' AND repair_id IS NULL AND category <> '${CAT.founderIn}'
+      AND (description = 'Взнос в кассу на старт' OR (number = 'ПКО-0001' AND description LIKE '%Взнос в кассу%'));
+  `);
+  // телефоны клиентов в одном виде «+992 XX XXX XX XX», чтобы находились дубликаты
+  for (const c of db.prepare('SELECT id, phone FROM clients').all()) {
+    let d = String(c.phone ?? '').replace(/\D/g, '');
+    if (d.length === 12 && d.startsWith('992')) d = d.slice(3);
+    if (d.length !== 9) continue;
+    const f = `+992 ${d.slice(0, 2)} ${d.slice(2, 5)} ${d.slice(5, 7)} ${d.slice(7)}`;
+    if (f !== c.phone) db.prepare('UPDATE clients SET phone = ? WHERE id = ?').run(f, c.id);
+  }
+  // в описании оплаты по заявке всегда есть машина и госномер
+  for (const e of db.prepare("SELECT e.id, e.repair_id, c.brand, c.model, c.year, c.plate FROM cash_entries e JOIN repairs r ON r.id = e.repair_id JOIN cars c ON c.id = r.car_id WHERE e.description NOT LIKE '%:%'").all()) {
+    const car = [e.brand, e.model, e.year].filter(Boolean).join(' ');
+    db.prepare('UPDATE cash_entries SET description = ? WHERE id = ?').run(`Заявка №${e.repair_id}: ${car}${e.plate ? `, ${e.plate}` : ''}`, e.id);
+  }
+  // в «Диагностике» без мастера заявка стоять не может: возвращаем её в «Новый», администратор отправит заново
+  const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  for (const r of db.prepare("SELECT id FROM repairs WHERE status = 'check' AND master_id IS NULL").all()) {
+    db.prepare("UPDATE repairs SET status = 'new', status_at = ? WHERE id = ?").run(stamp, r.id);
+    db.prepare("INSERT INTO repair_log (repair_id, from_status, to_status, user_name, note, at) VALUES (?, 'check', 'new', 'Система', 'Мастер не назначен: заявка возвращена в «Новый»', ?)").run(r.id, stamp);
+  }
 }
 
 // quantity — остаток на складе, initial_quantity — первоначальное количество (израсходовано = initial − quantity).
