@@ -432,49 +432,73 @@ export function initService(ui) {
       sendComment.disabled = true;
       try { await api(`/repairs/${id}/comments`, 'POST', { text: commentText.value }); back(); } catch (e) { toast(e.message); sendComment.disabled = false; }
     } }, 'Добавить');
+    const works = r.items.filter((i) => i.kind !== 'part');
+    const parts = r.items.filter((i) => i.kind === 'part');
+    const canEditItems = office && open && r.status !== 'final_pay' && r.status !== 'new';
+    const itemsBlock = (title, list, empty) => h('section', { class: 'rsec' },
+      h('div', { class: 'rsec-head' }, h('h3', {}, title, list.length ? h('span', { class: 'cnt' }, list.length) : null), h('span', { class: 'spacer' }),
+        list.length ? h('b', { class: 'num' }, money(list.reduce((t, i) => t + i.sum, 0))) : null),
+      list.length ? h('ul', { class: 'lines' }, list.map((i) => h('li', { class: i.stage === 'parts_pending' ? 'pending' : '' },
+        h('div', { class: 'l-name' }, i.name, i.stage === 'parts_pending' ? h('div', { class: 'muted' }, 'ждёт согласия клиента') : null, i.batch ? h('div', { class: 'muted' }, `накладная на запчасти №${r.id}-${i.batch}`) : null),
+        h('div', { class: 'l-qty muted' }, `${fmt(i.quantity)} × ${money(i.price)}`), h('div', { class: 'l-sum' }, money(i.sum))))) : h('div', { class: 'hint' }, empty));
     dialog.classList.add('wide', 'repair-dlg');
     dialog.replaceChildren(
       h('div', { class: 'r-head' },
-        h('div', { class: 'r-title' }, h('h2', {}, `Заявка №${r.id}`), badge(r.status), h('span', { class: 'muted' }, `в статусе ${ago(r.status_at)}`)),
+        h('button', { type: 'button', class: 'link back-x', onclick: () => dialog.close(), 'aria-label': 'Назад' }, '‹'),
+        h('div', { class: 'r-title' }, h('h2', {}, `№${r.id}`), badge(r.status), h('span', { class: `muted${late(r) ? ' late' : ''}` }, ago(r.status_at))),
         h('div', { class: 'r-head-btns' },
-          h('button', { type: 'button', class: 'docs-btn', onclick: () => docsDialog(r, back) }, docIcon(), ' Документы ', h('b', { class: 'docs-n' }, docsCount)),
+          h('button', { type: 'button', class: 'docs-btn', onclick: () => docsDialog(r, back), title: 'Документы' }, docIcon(), h('span', { class: 'hide-sm' }, ' Документы'), h('b', { class: 'docs-n' }, docsCount)),
           office ? h('button', { type: 'button', onclick: () => smsDialog(r, { new: 'accepted', check: 'accepted', review: 'price', parts: 'parts', done: 'ready', final_pay: 'ready' }[r.status]) }, 'SMS') : null,
           h('button', { type: 'button', class: 'link close-x', onclick: () => dialog.close(), 'aria-label': 'Закрыть' }, '✕'))),
-      h('div', { class: `next ${r.needs_action ? 'mine' : ''}` }, NEXT[r.status], r.status === 'parts' && r.parts_mode === 'client' ? h('div', {}, 'Клиент везёт запчасть сам.') : null,
+      h('div', { class: `next ${r.needs_action ? 'mine' : ''}` }, h('div', { class: 'next-text' }, NEXT[r.status]), r.status === 'parts' && r.parts_mode === 'client' ? h('div', {}, 'Клиент везёт запчасть сам.') : null,
         r.refusal_reason ? h('div', {}, h('b', {}, 'Причина: '), r.refusal_reason) : null,
         r.kept_amount ? h('div', {}, `Оставлено за диагностику: ${money(r.kept_amount)}`) : null,
         actions.length ? h('div', { class: 'next-actions' }, actions) : null),
       r.client.note ? h('div', { class: 'note-box' }, h('b', {}, 'Заметка о клиенте: '), r.client.note) : null,
       h('div', { class: 'r-grid' },
+        // 1. Автомобиль
+        h('section', { class: 'panel' },
+          h('div', { class: 'p-head' }, h('h3', {}, 'Автомобиль'), edit(() => carForm(r.client.id, r.car, back, back))),
+          h('div', { class: 'p-big' }, r.car.title, ' ', plate(r.car)),
+          info([['VIN', r.car.vin], ['Техпаспорт', r.car.tech_passport], ['Цвет', r.car.color], ['Пробег', r.mileage != null ? `${fmt(r.mileage)} км` : '']])),
+        // 2. Клиент
         h('section', { class: 'panel' },
           h('div', { class: 'p-head' }, h('h3', {}, 'Клиент'), edit(() => clientForm(r.client, back, back))),
           h('div', { class: 'p-big' }, r.client.full_name),
-          info([['Телефон', r.client.phone], ['Дата рождения', r.client.birth_date ? fmtDate(r.client.birth_date) : ''],
+          info([['Телефон', r.client.phone ? h('a', { href: `tel:${r.client.phone.replace(/\s/g, '')}`, class: 'xlink' }, r.client.phone) : ''], ['Дата рождения', r.client.birth_date ? fmtDate(r.client.birth_date) : ''],
             ['Паспорт', [r.client.passport, r.client.passport_issued].filter(Boolean).join(', ')], ['Адрес', r.client.address]])),
+        // 3. Информация о заявке
         h('section', { class: 'panel' },
-          h('div', { class: 'p-head' }, h('h3', {}, 'Машина'), edit(() => carForm(r.client.id, r.car, back, back))),
-          h('div', { class: 'p-big' }, r.car.title, ' ', plate(r.car)),
-          info([['VIN', r.car.vin], ['Техпаспорт', r.car.tech_passport], ['Цвет', r.car.color], ['Пробег', r.mileage != null ? `${fmt(r.mileage)} км` : ''], ['Мастер', r.master_name]])),
-        h('section', { class: 'panel money-panel' },
-          h('div', { class: 'p-head' }, h('h3', {}, 'Деньги')),
-          h('div', { class: 'p-big' }, money(r.total)),
-          info([['Ждёт согласия', r.pending_total ? money(r.pending_total) : ''], ['Оплачено', money(r.paid)],
-            ['Осталось', money(Math.max(0, r.balance))], ['К оплате сейчас', r.due ? money(r.due) : ''], ['Договор', r.contract ? `подписан ${when(r.contract.signed_at)}` : 'не подписан']]))),
-      h('div', { class: 'r-text' },
-        h('section', { class: 'panel' }, h('div', { class: 'p-head' }, h('h3', {}, 'Жалоба клиента'), open ? edit(editInfo) : null), h('p', {}, r.complaint)),
-        h('section', { class: 'panel' }, h('div', { class: 'p-head' }, h('h3', {}, `Осмотр мастера${r.master_name ? `: ${r.master_name}` : ''}`)),
-          h('p', {}, r.diagnosis || h('span', { class: 'muted' }, 'Осмотра ещё нет')), r.master_note ? h('p', { class: 'muted' }, `Комментарий: ${r.master_note}`) : null)),
-      h('section', { class: 'invoice' },
-        h('div', { class: 'invoice-head' }, h('span', {}, docIcon(), ' Накладная'), h('span', { class: 'spacer' }), h('b', {}, money(r.total + (r.pending_total || 0))),
-          office && open && r.status !== 'final_pay' && r.status !== 'new' ? h('button', { type: 'button', class: 'invoice-edit', onclick: editItems }, 'Изменить') : null),
-        itemsTable(r.items)),
-      h('section', { class: 'panel' }, h('div', { class: 'p-head' }, h('h3', {}, `Комментарии (${r.comments.length})`)),
-        r.comments.length ? h('ul', { class: 'comments' }, r.comments.map((c) => h('li', {}, h('div', { class: 'who' }, `${c.user_name} · ${when(c.at)}`), c.text))) : h('div', { class: 'hint' }, 'Комментариев пока нет'),
-        office ? h('div', { class: 'comment-add' }, commentText, sendComment) : null),
-      r.payments.length ? h('details', { open: true }, h('summary', {}, `Оплаты и возвраты (${r.payments.length})`), h('ul', { class: 'log' }, r.payments.map((p) => h('li', {}, `${fmtDate(p.entry_date)} · ${p.number} · ${p.category} · `, h('b', { class: p.kind === 'expense' ? 'late' : '' }, `${p.kind === 'expense' ? '−' : ''}${money(p.amount_tjs)}`), ` · ${p.responsible}`)))) : null,
-      r.sms.length ? h('details', {}, h('summary', {}, `SMS (${r.sms.length})`), h('ul', { class: 'log' }, r.sms.map((x) => h('li', {}, `${when(x.at)} · ${x.status === 'sent' ? 'отправлено' : 'не отправлено'} · ${x.text}`)))) : null,
-      h('details', {}, h('summary', {}, 'История заявки'), h('ul', { class: 'log' }, r.log.map((l) => h('li', {}, `${when(l.at)} · ${l.user_name} · `,
-        l.from_status === l.to_status ? '' : h('b', {}, label(l.to_status)), l.note ? ` · ${l.note}` : '')))));
+          h('div', { class: 'p-head' }, h('h3', {}, 'Заявка'), open ? edit(editInfo) : null),
+          info([['Принята', when(r.created_at)], ['Мастер', r.master_name || 'не назначен'], ['Жалоба', r.complaint], ['Осмотр', r.diagnosis || 'ещё нет'], ['Комментарий мастера', r.master_note]]))),
+      // 4–5. Работы и запчасти
+      h('div', { class: 'r-items' },
+        canEditItems ? h('div', { class: 'r-items-tools' }, h('button', { type: 'button', class: 'small', onclick: editItems }, 'Изменить работы и запчасти')) : null,
+        itemsBlock('Работы', works, 'Работ пока нет: мастер ещё не написал накладную'),
+        itemsBlock('Запчасти', parts, 'Запчастей нет')),
+      // 6. Стоимость
+      h('section', { class: 'rsec cost' },
+        h('div', { class: 'rsec-head' }, h('h3', {}, 'Стоимость')),
+        h('dl', { class: 'sum-list' },
+          [['Итого по заявке', money(r.total), 'strong'], r.pending_total ? ['Ждёт согласия клиента', `+ ${money(r.pending_total)}`] : null, ['Оплачено', money(r.paid)],
+            ['Осталось', money(Math.max(0, r.balance))], r.due ? ['К оплате сейчас', money(r.due), 'due'] : null,
+            ['Договор', r.contract ? `подписан ${when(r.contract.signed_at)}` : 'не подписан', r.contract ? '' : 'warn']].filter(Boolean)
+            .map(([k, v, c]) => h('div', { class: c ?? '' }, h('dt', {}, k), h('dd', {}, v))))),
+      // 7. Оплаты
+      h('details', { class: 'rsec', open: r.payments.length > 0 }, h('summary', {}, `Оплаты и возвраты (${r.payments.length})`),
+        r.payments.length ? h('ul', { class: 'log' }, r.payments.map((p) => h('li', {}, `${fmtDate(p.entry_date)} · ${p.number} · ${p.category} · `, h('b', { class: p.kind === 'expense' ? 'late' : '' }, `${p.kind === 'expense' ? '−' : ''}${money(p.amount_tjs)}`), ` · ${p.responsible}`))) : h('div', { class: 'hint' }, 'Оплат пока не было')),
+      // 8. Комментарии
+      h('section', { class: 'rsec' }, h('div', { class: 'rsec-head' }, h('h3', {}, 'Комментарии', r.comments.length ? h('span', { class: 'cnt' }, r.comments.length) : null)),
+        r.comments.length ? h('ul', { class: 'comments' }, r.comments.map((c) => h('li', {}, h('div', { class: 'who' }, `${c.user_name} · ${when(c.at)}`), c.text))) : null,
+        office ? h('div', { class: 'comment-add' }, commentText, sendComment) : (r.comments.length ? null : h('div', { class: 'hint' }, 'Комментариев нет'))),
+      // 9. История
+      h('details', { class: 'rsec' }, h('summary', {}, `История изменений (${r.log.length})`), h('ul', { class: 'log' }, r.log.map((l) => h('li', {}, `${when(l.at)} · ${l.user_name} · `,
+        l.from_status === l.to_status ? '' : h('b', {}, label(l.to_status)), l.note ? ` · ${l.note}` : '')))),
+      r.sms.length ? h('details', { class: 'rsec' }, h('summary', {}, `SMS (${r.sms.length})`), h('ul', { class: 'log' }, r.sms.map((x) => h('li', {}, `${when(x.at)} · ${x.status === 'sent' ? 'отправлено' : 'не отправлено'} · ${x.text}`)))) : null,
+      // 10. Документы
+      h('section', { class: 'rsec' }, h('div', { class: 'rsec-head' }, h('h3', {}, 'Документы'), h('span', { class: 'spacer' }),
+        h('button', { type: 'button', class: 'docs-btn', onclick: () => docsDialog(r, back) }, docIcon(), ` Открыть (${docsCount})`)),
+        h('div', { class: 'hint' }, ['Договор', 'накладная', ...batches.map((b) => `накладная на запчасти №${r.id}-${b}`), ['closed', 'issued'].includes(r.status) ? 'акт' : null].filter(Boolean).join(', '))));
     if (!dialog.open) dialog.showModal();
   }
 
@@ -651,7 +675,7 @@ export function initService(ui) {
   let repairFilter = 'mine';
   async function renderRepairs() {
     const list = await api('/repairs');
-    const search = h('input', { type: 'search', placeholder: 'Поиск по всем заявкам: №, клиент, телефон, госномер, VIN', style: 'max-width:380px' });
+    const search = h('input', { type: 'search', placeholder: 'Поиск: №, клиент, телефон, госномер, VIN', class: 'search' });
     // Три простые вкладки; точный статус — в выпадающем списке, только если нужен.
     const chips = h('div', { class: 'list-tabs' });
     const body = h('div');
@@ -676,7 +700,13 @@ export function initService(ui) {
         || (r.car.plate ?? '').toLowerCase().replace(/\s/g, '').includes(q.replace(/\s/g, '')) || r.car.title.toLowerCase().includes(q) || (r.car.vin ?? '').toLowerCase().includes(q);
       const rows = q ? list.filter(hit) : list.filter(fn);
       chips.classList.toggle('dim', !!q);
-      body.replaceChildren(h('div', { class: 'card' }, rows.length ? h('table', {},
+      // на телефоне вместо широкой таблицы — карточки: №, машина, госномер, клиент, статус, деньги
+      const cards = rows.length ? h('div', { class: 'r-cards mob-only' }, rows.map((r) => h('button', { type: 'button', class: `r-card${isMine(r) ? ' mine' : ''}`, onclick: () => openRepair(r.id, renderRepairs) },
+        h('div', { class: 'rc-top' }, h('b', {}, `№${r.id}`), badge(r.status), h('span', { class: `rc-ago${late(r) ? ' late' : ''}` }, ago(r.status_at))),
+        h('div', { class: 'rc-car' }, r.car.title, ' ', plate(r.car)),
+        h('div', { class: 'rc-client' }, r.client_name, r.master_name ? h('span', { class: 'muted' }, ` · ${r.master_name}`) : null),
+        r.total || r.due ? h('div', { class: 'rc-money' }, r.total ? h('span', {}, money(r.total)) : null, r.due ? h('span', { class: 'rc-due' }, `к оплате ${money(r.due)}`) : r.paid ? h('span', { class: 'muted' }, `оплачено ${money(r.paid)}`) : null) : null))) : null;
+      body.replaceChildren(cards, h('div', { class: `card${rows.length ? ' desk-only' : ''}` }, rows.length ? h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, '№'), h('th', {}, 'Клиент'), h('th', {}, 'Машина'), h('th', {}, 'Мастер'), h('th', {}, 'Статус'), h('th', { class: 'num' }, 'Сумма'), h('th', { class: 'num' }, 'Оплачено'))),
         h('tbody', {}, rows.map((r) => h('tr', { class: `clickable${isMine(r) ? ' mine' : ''}`, onclick: () => openRepair(r.id, renderRepairs) },
           h('td', {}, h('b', {}, r.id), h('div', { class: 'muted' }, when(r.created_at))),
@@ -689,8 +719,8 @@ export function initService(ui) {
         : h('div', { class: 'empty' }, q ? 'Ничего не найдено.' : repairFilter === 'mine' ? 'Сейчас от вас ничего не ждут.' : 'Заявок нет.')));
     };
     search.addEventListener('input', draw);
-    view.replaceChildren(h('h1', {}, 'Заявки'), h('p', { class: 'sub-title' }, isOffice() ? 'Каждая машина в сервисе. Жёлтым отмечены заявки, где нужно ваше действие: позвонить, принять оплату, выдать машину.' : 'Все заявки (только просмотр).'),
-      h('div', { class: 'toolbar' }, isOffice() ? h('button', { class: 'primary big', onclick: () => newRepair((r) => { renderRepairs(); openRepair(r.id, renderRepairs); }) }, '+ Новая заявка') : null, search),
+    view.replaceChildren(h('h1', {}, 'Заявки'), isOffice() ? null : h('p', { class: 'sub-title' }, 'Только просмотр.'),
+      h('div', { class: 'toolbar' }, search, isOffice() ? h('button', { class: 'primary fab', onclick: () => newRepair((r) => { renderRepairs(); openRepair(r.id, renderRepairs); }) }, '+ Новая заявка') : null),
       chips, body);
     draw();
   }
@@ -757,7 +787,7 @@ export function initService(ui) {
     if (!dialog.open) dialog.showModal();
   }
   async function renderClients() {
-    const search = h('input', { type: 'search', placeholder: 'Фамилия, телефон, VIN или госномер', style: 'max-width:340px' });
+    const search = h('input', { type: 'search', placeholder: 'Фамилия, телефон, VIN или госномер', class: 'search' });
     const body = h('div');
     const draw = async () => {
       const list = await api(`/clients?q=${encodeURIComponent(search.value.trim())}`);
@@ -768,7 +798,7 @@ export function initService(ui) {
     };
     let t; search.addEventListener('input', () => { clearTimeout(t); t = setTimeout(draw, 250); });
     view.replaceChildren(h('h1', {}, 'Клиенты'), h('p', { class: 'sub-title' }, 'Данные из паспорта и техпаспорта, все машины и заявки клиента.'),
-      h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: () => clientForm(null, draw) }, '+ Клиент'), search), body);
+      h('div', { class: 'toolbar' }, search, h('button', { class: 'primary fab', onclick: () => clientForm(null, draw) }, '+ Клиент')), body);
     draw();
   }
 
@@ -916,22 +946,22 @@ export function initService(ui) {
     const cashNow = accounts.reduce((t, a) => t + (a.value ?? a.balance_tjs ?? 0), 0);
     const tile = (t, v, sub, href) => h('a', { class: 'tile', href }, h('div', { class: 'tile-label' }, t), h('div', { class: 'tile-value' }, v), sub ? h('div', { class: 'tile-sub' }, sub) : null);
     const flow = meta.statuses.filter((s) => !['issued', 'refused'].includes(s.key));
-    const max = Math.max(1, ...flow.map((s) => list.filter((r) => r.status === s.key).length));
     const stuck = live.filter(late).sort((a, b) => a.status_at.localeCompare(b.status_at)).slice(0, 8);
-    view.replaceChildren(h('h1', {}, 'Дашборд'), h('p', { class: 'sub-title' }, `${meta.company_name}: сервис и деньги на сегодня`),
+    const goStatus = (k) => { repairFilter = k; location.hash = '#/repairs'; };
+    view.replaceChildren(h('h1', {}, 'Дашборд'),
       h('div', { class: 'tiles' },
-        tile('Машин в сервисе', live.length, `${list.filter((r) => r.needs_action).length} ждут администратора`, '#/repairs'),
-        tile('Ждут оплаты в кассе', money(dueNow), `${list.filter((r) => r.due > 0).length} клиентов`, '#/topay'),
-        tile('Выручка за месяц', money(closedM.reduce((t, r) => t + r.total, 0)), `${closedM.length} машин сделано`, '#/pnl'),
-        tile('Отказы за месяц', refusedM.length, refusedM.length ? 'причины в заявках' : 'отказов нет', '#/repairs'),
-        tile('Деньги на счетах', money(cashNow), 'касса и банки', '#/accounts')),
+        tile('В сервисе', live.length, `${list.filter((r) => r.needs_action).length} ждут администратора`, '#/repairs'),
+        tile('Ждут оплаты', money(dueNow), `${list.filter((r) => r.due > 0).length} клиентов`, '#/topay'),
+        tile('Выручка за месяц', money(closedM.reduce((t, r) => t + r.total, 0)), `${closedM.length} машин`, '#/pnl'),
+        tile('Отказы за месяц', refusedM.length, null, '#/repairs'),
+        tile('На счетах', money(cashNow), null, '#/accounts')),
       h('div', { class: 'dash-cols' },
-        h('section', { class: 'panel' }, h('h3', {}, 'Где сейчас машины'), flow.map((s) => {
+        h('section', { class: 'panel' }, h('h3', {}, 'Где сейчас машины'), h('ul', { class: 'dash-list' }, flow.map((s) => {
           const n = list.filter((r) => r.status === s.key).length;
-          return h('div', { class: 'flow-row' }, h('span', {}, s.label), h('span', { class: 'flow-bar' }, h('i', { class: `rs-${s.key}`, style: `width:${(n / max) * 100}%` })), h('b', {}, n));
-        })),
+          return h('li', { class: `clickable${n ? '' : ' zero'}`, onclick: () => goStatus(s.key) }, h('span', {}, badge(s.key)), h('b', {}, n));
+        }))),
         h('section', { class: 'panel' }, h('h3', {}, 'Застряли дольше 3 часов'), stuck.length ? h('ul', { class: 'dash-list' }, stuck.map((r) => h('li', { class: 'clickable', onclick: () => openRepair(r.id, renderDashboard) },
-          h('b', {}, `№${r.id} `), `${r.car.title} `, plate(r.car), ' ', badge(r.status), h('span', { class: 'muted late' }, ` ${ago(r.status_at)}`)))) : h('div', { class: 'hint' }, 'Всё движется.'))));
+          h('span', {}, h('b', {}, `№${r.id} `), `${r.car.title} `, plate(r.car)), h('span', {}, badge(r.status), h('span', { class: 'late' }, ` ${ago(r.status_at)}`))))) : h('div', { class: 'hint' }, 'Всё движется.'))));
   }
   async function renderMasters() {
     const list = await api('/repairs');

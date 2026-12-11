@@ -59,7 +59,7 @@ function openForm(title, build, onSubmit, submitLabel = 'Сохранить', on
   const collect = build(form);
   const submit = h('button', { type: 'submit', class: 'primary' }, submitLabel);
   form.append(err, h('div', { class: 'dialog-actions' },
-    h('button', { type: 'button', onclick: () => { dialog.close(); onCancel?.(); } }, 'Отмена'), submit));
+    h('button', { type: 'button' }, 'Отмена'), submit));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (submit.disabled) return;
@@ -71,10 +71,21 @@ function openForm(title, build, onSubmit, submitLabel = 'Сохранить', on
     } catch (ex) { err.textContent = ex.message; }
     finally { busy(submit, false); }
   });
+  // Защита от потери введённого: если что-то изменили, закрыть без сохранения можно только после подтверждения.
+  let dirty = false;
+  form.addEventListener('input', () => { dirty = true; }, { capture: true });
+  form.addEventListener('change', () => { dirty = true; }, { capture: true });
+  const cancelBtn = form.querySelector('.dialog-actions button[type=button]');
+  const leave = () => !dirty || window.confirm('Закрыть без сохранения? Введённые данные пропадут.');
+  cancelBtn.onclick = (e) => { e.stopImmediatePropagation(); if (!leave()) return; dialog.close(); onCancel?.(); };
+  guardDialog = (e) => { if (dialog.contains(form) && !leave()) e.preventDefault(); };
   dialog.classList.remove('repair-dlg');
-  dialog.replaceChildren(h('h2', {}, title), form);
+  dialog.replaceChildren(h('div', { class: 'dlg-head' }, h('h2', {}, title)), form);
   if (!dialog.open) dialog.showModal();
 }
+// Esc / жест «назад» на телефоне закрывает окно: проверяем, не потеряются ли данные формы.
+let guardDialog = null;
+dialog.addEventListener('cancel', (e) => { guardDialog?.(e); });
 
 const field = (label, input) => h('div', { class: 'field' }, h('label', {}, label), input);
 
@@ -88,7 +99,7 @@ function confirmDialog(message, onYes, label = 'Удалить', { danger = true
   }, label);
   dialog.classList.remove('repair-dlg');
   dialog.replaceChildren(
-    h('h2', {}, 'Подтверждение'), h('p', {}, message),
+    h('div', { class: 'dlg-head' }, h('h2', {}, 'Подтверждение')), h('p', {}, message),
     h('div', { class: 'dialog-actions' }, h('button', { onclick: () => dialog.close() }, 'Отмена'), yes));
   if (!dialog.open) dialog.showModal();
 }
@@ -1322,6 +1333,18 @@ function addExportButton(name) {
   h1.classList.add('with-export');
   h1.append(h('button', { class: 'export-btn', type: 'button', title: 'Скачать таблицу в Excel (то, что сейчас на экране)', onclick: () => exportPage(name) }, '⬇ Скачать'));
 }
+// На телефоне «Скачать» — значок в верхней полосе, а длинные наборы фильтров свёрнуты под кнопкой «Фильтры».
+const phone = matchMedia('(max-width: 760px)');
+function mobilize(name) {
+  view.querySelector('h1')?.classList.add('page-title');
+  const slot = $('#topbar-export');
+  slot.replaceChildren(view.querySelector('.export-btn') ? h('button', { type: 'button', class: 'link', title: 'Скачать в Excel', 'aria-label': 'Скачать в Excel', onclick: () => exportPage(name) }, '⬇') : '');
+  for (const f of view.querySelectorAll('.filters')) {
+    if (f.parentElement.matches('details.filters-box') || f.querySelectorAll('select, input').length < 4) continue;
+    const box = h('details', { class: 'filters-box', open: !phone.matches }, h('summary', {}, 'Фильтры'));
+    f.replaceWith(box); box.append(f);
+  }
+}
 
 const svc = initService({ h, api, toast, openForm, field, confirmDialog, money, fmt, fmtDate, today, view, dialog });
 Object.assign(pages, svc.pages);
@@ -1344,19 +1367,92 @@ async function route({ quiet = null } = {}) {
   shown = name;
   const page = pages[name];
   const seq = ++routeSeq;
-  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === name));
-  document.querySelector(`nav a.active`)?.closest('.sect')?.classList.add('open'); // раздел с открытой страницей раскрыт
+  document.querySelectorAll('a[data-route]').forEach((a) => a.classList.toggle('active', a.dataset.route === name));
+  document.querySelector('.sidebar nav a.active')?.closest('.sect')?.classList.add('open'); // раздел с открытой страницей раскрыт
+  $('#topbar-title').textContent = document.querySelector(`.sidebar nav a[data-route="${name}"]`)?.title ?? 'EcoCars';
+  // если раздела нет внизу, подсвечиваем «Ещё»
+  $('#tabbar').querySelector('button.tab')?.classList.toggle('active', !$('#tabbar').querySelector(`a[data-route="${name}"]`));
   const y = window.scrollY;
   if (!quiet) { view.replaceChildren(h('div', { class: 'page-loading' }, h('span', { class: 'spinner' }), 'Загрузка…')); window.scrollTo(0, 0); }
   try {
     await page();
     if (seq !== routeSeq) return;
     addExportButton(name);
+    mobilize(name);
     if (quiet) window.scrollTo(0, y);
   } catch (e) { if (seq === routeSeq) view.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, e.message))); }
 }
 
-document.querySelectorAll('nav .group').forEach((g) => g.addEventListener('click', () => g.parentElement.classList.toggle('open')));
+document.querySelectorAll('.sidebar nav .group').forEach((g) => g.addEventListener('click', () => g.parentElement.classList.toggle('open')));
+
+/* ---------- Оболочка: иконки меню, нижняя панель на телефоне, «Ещё», сворачивание меню ---------- */
+const svg = (d) => { const el = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); el.setAttribute('viewBox', '0 0 24 24'); el.setAttribute('class', 'nav-ico'); el.setAttribute('aria-hidden', 'true'); el.innerHTML = d; return el; };
+const ICONS = {
+  dashboard: '<path d="M4 13h6V4H4zm0 7h6v-5H4zm10 0h6v-9h-6zm0-16v5h6V4z"/>',
+  master: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/>',
+  repairs: '<path d="M5 17h14M6 17l1.5-5h9L18 17M7 17v2M17 17v2"/><circle cx="8" cy="14.5" r=".6"/><circle cx="16" cy="14.5" r=".6"/><path d="M9 7h6M12 4v6"/>',
+  clients: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6.5 6.5 0 0 1 3.5 6"/>',
+  sms: '<path d="M4 5h16v11H8l-4 4z"/>',
+  topay: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7 15h4"/>',
+  cash: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/>',
+  accounts: '<path d="M3 10l9-6 9 6M5 10v8M10 10v8M14 10v8M19 10v8M3 20h18"/>',
+  pnl: '<path d="M4 20V4M4 20h16M8 16l4-5 3 3 5-6"/>',
+  cashflow: '<path d="M7 4v16M7 4L4 7M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3"/>',
+  balance: '<path d="M12 4v16M5 8h14M5 8l-2.5 6a3 3 0 0 0 5 0zM19 8l-2.5 6a3 3 0 0 0 5 0zM8 20h8"/>',
+  assets: '<path d="M4 8l8-4 8 4v8l-8 4-8-4zM4 8l8 4 8-4M12 12v8"/>',
+  employees: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  masters: '<path d="M4 20h16M7 20V10M12 20V5M17 20v-7"/>',
+  users: '<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+  more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
+};
+const SHORT = { dashboard: 'Сводка', master: 'Машины', repairs: 'Заявки', clients: 'Клиенты', sms: 'SMS', topay: 'К оплате', cash: 'Касса', accounts: 'Счета',
+  pnl: 'ОПиУ', cashflow: 'ДДС', balance: 'Баланс', assets: 'ОС', employees: 'Сотрудники', masters: 'Мастера', users: 'Доступ', settings: 'Настройки' };
+// какие разделы вынесены вниз на телефоне (первые 4 разрешённые); остальные — в «Ещё»
+const TAB_ORDER = ['repairs', 'master', 'topay', 'cash', 'clients', 'dashboard', 'employees', 'pnl', 'accounts', 'balance'];
+document.querySelectorAll('.sidebar nav a[data-route]').forEach((a) => {
+  const ico = ICONS[a.dataset.route];
+  if (ico) a.prepend(svg(ico));
+  const txt = [...a.childNodes].find((n) => n.nodeType === 3 && n.textContent.trim());
+  if (txt) { const sp = h('span', { class: 'nav-text' }, txt.textContent.trim()); txt.replaceWith(sp); }
+  a.title = a.textContent.trim();
+});
+const collapseBtn = $('#collapse-btn');
+const setCollapsed = (on) => { document.body.classList.toggle('nav-collapsed', on); localStorage.setItem('navCollapsed', on ? '1' : ''); collapseBtn.title = on ? 'Развернуть меню' : 'Свернуть меню'; };
+collapseBtn.addEventListener('click', () => setCollapsed(!document.body.classList.contains('nav-collapsed')));
+setCollapsed(localStorage.getItem('navCollapsed') === '1');
+const sheet = $('#more-sheet');
+const closeSheet = () => { sheet.hidden = true; };
+$('#more-close').addEventListener('click', closeSheet);
+sheet.addEventListener('click', (e) => { if (e.target === sheet || e.target.closest('a')) closeSheet(); });
+function buildTabbar() {
+  const routes = [...document.querySelectorAll('.sidebar nav a[data-route]')].filter((a) => !a.hidden).map((a) => a.dataset.route);
+  const main = TAB_ORDER.filter((r) => routes.includes(r)).slice(0, routes.length > 5 ? 4 : 5);
+  const tab = (r) => h('a', { href: `#/${r}`, 'data-route': r, class: 'tab' }, svg(ICONS[r]), h('span', {}, SHORT[r]), h('b', { class: 'nav-badge', 'data-badge': r }));
+  const rest = routes.filter((r) => !main.includes(r));
+  $('#tabbar').replaceChildren(...main.map(tab), rest.length ? h('button', { type: 'button', class: 'tab', onclick: () => { sheet.hidden = false; } }, svg(ICONS.more), h('span', {}, 'Ещё')) : null);
+  document.body.classList.toggle('has-tabbar', routes.length > 1);
+  // «Ещё»: все разделы по группам, как в боковом меню (там же выход и смена пароля)
+  const groups = [...document.querySelectorAll('.sidebar nav > a[data-route], .sidebar nav .sect')].filter((x) => !x.hidden).map((x) => {
+    const links = x.matches('a') ? [x] : [...x.querySelectorAll('a[data-route]')].filter((a) => !a.hidden);
+    return h('div', { class: 'sheet-group' }, x.matches('.sect') ? h('div', { class: 'sheet-title' }, x.querySelector('.group').textContent) : null,
+      h('div', { class: 'sheet-grid' }, links.map((a) => h('a', { href: `#/${a.dataset.route}`, 'data-route': a.dataset.route, class: 'sheet-link' }, svg(ICONS[a.dataset.route]), h('span', {}, a.title)))));
+  });
+  $('#more-body').replaceChildren(...groups, h('div', { class: 'sheet-me' }, $('#me').cloneNode(true)));
+  $('#more-body').querySelectorAll('.sheet-me button').forEach((b, i) => { b.onclick = () => { closeSheet(); $('#me').querySelectorAll('button')[i].click(); }; });
+}
+
+/* ---------- Таблицы на телефоне превращаются в карточки: каждой ячейке — подпись из заголовка ---------- */
+function labelTables(root) {
+  for (const t of root.querySelectorAll('table:not(.report):not([data-rt])')) {
+    t.dataset.rt = '1';
+    const heads = [...t.querySelectorAll('thead th')].map((th) => th.textContent.trim());
+    if (!heads.length) { t.classList.add('rt-plain'); continue; }
+    t.classList.add('rt');
+    for (const tr of t.querySelectorAll('tbody tr, tfoot tr')) [...tr.children].forEach((td, i) => { if (heads[i] && !td.dataset.label) td.dataset.label = heads[i]; });
+  }
+}
+for (const root of [view, dialog]) new MutationObserver(() => labelTables(root)).observe(root, { childList: true, subtree: true });
 dialog.addEventListener('close', () => { if (!dialog.open) dialog.classList.remove('wide', 'master-dlg', 'repair-dlg'); });
 
 async function boot(user) {
@@ -1365,12 +1461,14 @@ async function boot(user) {
   document.body.classList.remove('login-mode');
   // Только мастер (без других разделов) работает в простом режиме: крупные кнопки, без меню.
   document.body.dataset.role = me.role === 'master' ? 'master' : 'office';
-  document.querySelectorAll('nav a[data-route]').forEach((a) => { a.hidden = !allowed(a.dataset.route); });
-  document.querySelectorAll('nav .sect').forEach((s) => { s.hidden = ![...s.querySelectorAll('a[data-route]')].some((a) => !a.hidden); });
+  document.querySelectorAll('.sidebar nav a[data-route]').forEach((a) => { a.hidden = !allowed(a.dataset.route); });
+  document.querySelectorAll('.sidebar nav .sect').forEach((s) => { s.hidden = ![...s.querySelectorAll('a[data-route]')].some((a) => !a.hidden); });
   document.body.classList.remove('booting');
   $('#me').replaceChildren(h('div', { class: 'me-name' }, me.full_name, h('small', {}, me.role_label)),
     h('button', { class: 'link', onclick: () => svc.changePassword() }, 'Сменить пароль'),
     h('button', { class: 'link', onclick: async () => { await api('/auth/logout', 'POST', {}); location.hash = ''; location.reload(); } }, 'Выйти'));
+  $('#topbar-user').replaceChildren(h('button', { type: 'button', class: 'link', onclick: () => { sheet.hidden = false; } }, me.full_name.split(' ')[0]));
+  buildTabbar();
   const meta = await svc.loadMeta();
   $('#brand-name').textContent = meta.company_name;
   if (has('cash') || has('topay')) cashMeta = await api('/cash/meta');

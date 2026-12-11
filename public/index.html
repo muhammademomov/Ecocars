@@ -2,14 +2,21 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#14532d">
   <title>EcoCars — CRM</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body class="booting">
+  <header class="topbar">
+    <span class="topbar-title" id="topbar-title">EcoCars</span>
+    <span id="topbar-export"></span>
+    <span class="topbar-user" id="topbar-user"></span>
+  </header>
   <aside class="sidebar">
-    <div class="brand"><span id="brand-name">EcoCars</span><small>CRM автосервиса</small></div>
+    <div class="brand"><span class="brand-mark">E</span><span class="brand-text"><span id="brand-name">EcoCars</span><small>CRM</small></span>
+      <button type="button" class="collapse-btn" id="collapse-btn" title="Свернуть меню" aria-label="Свернуть меню"></button></div>
     <nav>
       <a href="#/dashboard" data-route="dashboard" data-sec="dashboard">Дашборд</a>
       <a href="#/master" data-route="master" data-sec="master">Мои машины <b class="nav-badge" data-badge="master"></b></a>
@@ -52,6 +59,8 @@
     <div id="me" class="me"></div>
   </aside>
   <main id="view"></main>
+  <nav class="tabbar" id="tabbar" aria-label="Основные разделы"></nav>
+  <div class="sheet" id="more-sheet" hidden><div class="sheet-panel" role="dialog" aria-label="Все разделы"><div class="sheet-head"><b>Все разделы</b><button type="button" class="link" id="more-close" aria-label="Закрыть">✕</button></div><div class="sheet-body" id="more-body"></div></div></div>
   <dialog id="dialog"></dialog>
   <div id="toast" role="status"></div>
   <script type="module" src="/app.js"></script>
