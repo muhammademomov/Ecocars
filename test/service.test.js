@@ -34,35 +34,38 @@ const act = (who, id, action, body = {}) => who(`/api/repairs/${id}/action`, 'PO
 const fund = (call, cash, amount) => call('/api/cash', 'POST', { kind: 'income', entry_date: today(), category: 'Вклад учредителя / уставный капитал', account_id: cash.id, responsible: 'Директор', amount });
 const reports = async (call) => (await call(`/api/reports?from=2000-01-01&to=${today()}`)).data;
 
-// Довести заявку до нужного статуса (оплаты принимаются полностью).
+// Довести заявку до нужного этапа. Этапы: статусы плюс «wait» (договорились, ждём предоплату — статус «Запрос»),
+// «extra» (запчасти покупает сервис, доплата к оплате — статус «Ремонт»), «paid» (Готово и всё оплачено — статус «Готово»).
+const STAGE_STATUS = { wait: 'review', extra: 'repair', paid: 'done' };
 async function driveTo(t, id, target) {
   const { admin, master, m1, cash } = t;
-  const path = ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'done', 'final_pay', 'closed'];
-  const pay = async () => {
+  const path = ['new', 'check', 'review', 'wait', 'repair', 'parts', 'extra', 'done', 'paid', 'issued'];
+  const pay = async (amount) => {
     const r = (await admin(`/api/repairs/${id}`)).data;
-    const res = await admin(`/api/repairs/${id}/pay`, 'POST', { account_id: cash.id, amount: +(r.pay_target - r.paid).toFixed(2) });
+    const res = await admin(`/api/repairs/${id}/pay`, 'POST', { account_id: cash.id, amount: amount ?? r.due });
     assert.equal(res.status, 201, JSON.stringify(res.data));
   };
-  const from = (await admin(`/api/repairs/${id}`)).data.status;
+  const cur = (await admin(`/api/repairs/${id}`)).data;
+  const from = cur.status === 'review' && cur.wait_prepay ? 'wait' : cur.status;
   for (const step of path.slice(path.indexOf(from) + 1, path.indexOf(target) + 1)) {
     let r;
     if (step === 'check') r = await act(admin, id, 'send_check', { master_id: m1 });
     if (step === 'review') r = await act(master, id, 'submit_diagnosis', { diagnosis: 'Люфт стойки', items: [{ kind: 'work', name: 'Замена стойки', price: 250 }, { kind: 'part', name: 'Стойка', quantity: 2, price: 200, cost: 120 }] });
-    if (step === 'prepay') {
+    if (step === 'wait') {
       assert.equal((await admin(`/api/repairs/${id}/contract`, 'POST', { signature: PNG })).status, 201);
       r = await act(admin, id, 'agree', { prepay: 300 });
     }
     if (step === 'repair') { await pay(); r = await admin(`/api/repairs/${id}`); }
     if (step === 'parts') r = await act(master, id, 'request_parts', { items: [{ kind: 'part', name: 'Пыльник', quantity: 1, price: 100 }] });
-    if (step === 'extra_pay') r = await act(admin, id, 'agree_parts', { amount: 100 });
+    if (step === 'extra') r = await act(admin, id, 'agree_parts', { amount: 100 });
     if (step === 'done') {
-      if (path.indexOf(target) >= path.indexOf('done')) { await pay(); }
+      if (path.indexOf(target) >= path.indexOf('done') && (await admin(`/api/repairs/${id}`)).data.due > 0) await pay();
       r = await act(master, id, 'finish');
     }
-    if (step === 'final_pay') r = await act(admin, id, 'to_payment');
-    if (step === 'closed') { await pay(); r = await admin(`/api/repairs/${id}`); }
+    if (step === 'paid') { await pay(); r = await admin(`/api/repairs/${id}`); }
+    if (step === 'issued') r = await act(admin, id, 'issue');
     assert.ok(r.status < 300, `${step}: ${JSON.stringify(r.data)}`);
-    assert.equal(r.data.status, step, `ожидали ${step}`);
+    assert.equal(r.data.status, STAGE_STATUS[step] ?? step, `ожидали ${step}`);
   }
 }
 
@@ -111,20 +114,26 @@ test('полный путь заявки: Новый → … → Выдано, �
     assert.equal((await act(t.master, id, 'submit_diagnosis', { diagnosis: 'x', items: [{ kind: 'part', name: 'a', quantity: 0, price: 10 }] })).status, 400);
     await driveTo(t, id, 'review'); // мастер: Диагностика → Запрос
     // предоплата больше суммы — нельзя
-    assert.equal((await act(t.admin, id, 'agree', { prepay: 5000 })).status, 400);
-    await driveTo(t, id, 'closed');
+    assert.equal((await act(t.admin, id, 'set_prepay', { prepay: 5000 })).status, 400);
+    await driveTo(t, id, 'paid');
     const r = (await t.admin(`/api/repairs/${id}`)).data;
     assert.equal(r.total, 750);
     assert.equal(r.paid, 750);
+    assert.equal(r.status, 'done');
     // описание ПКО содержит машину и госномер
     const cash = (await t.admin('/api/cash')).data.filter((e) => e.repair_id === id);
     assert.equal(cash.length, 3);
     assert.ok(cash.every((e) => /Zeekr 001.*AB 01/.test(e.description)), cash.map((e) => e.description).join(' | '));
-    // выдача: акт без автопечати — статус Выдано
+    // выручка — по кассе: все 750 уже в ОПиУ до выдачи; себестоимость запчастей — при выдаче
+    let rep = await reports(call);
+    assert.equal(rep.pnl.revenue, 750);
+    assert.equal(rep.pnl.cogs, 0);
+    // выдача: статус Выдано
     const issued = await act(t.admin, id, 'issue');
     assert.equal(issued.data.status, 'issued');
     // отчёты: себестоимость = закупка проданных запчастей, валовая прибыль не 100%
-    const rep = await reports(call);
+    rep = await reports(call);
+    assert.equal(rep.pnl.revenue, 750);
     assert.equal(rep.pnl.cogs, 240);
     assert.ok(rep.pnl.gross < rep.pnl.revenue);
     assert.equal(rep.cashflow.reconciliation.diff, 0);
@@ -141,26 +150,34 @@ test('нельзя принять оплату и начать ремонт бе
     const noPrepay = await act(t.admin, id, 'agree', { prepay: 0 });
     assert.equal(noPrepay.status, 409);
     assert.match(noPrepay.data.error, /Сначала подпишите договор/);
-    // с предоплатой статус «Предоплата», но касса деньги не примет
-    assert.equal((await act(t.admin, id, 'agree', { prepay: 200 })).data.status, 'prepay');
+    // и с предоплатой без договора не договориться, касса деньги не примет
+    assert.equal((await act(t.admin, id, 'agree', { prepay: 200 })).status, 409);
     const pay = await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 200 });
     assert.equal(pay.status, 409);
     assert.match(pay.data.error, /Сначала подпишите договор/);
     // подпись обязательна
     assert.equal((await t.admin(`/api/repairs/${id}/contract`, 'POST', { signature: 'nope' })).status, 400);
     assert.equal((await t.admin(`/api/repairs/${id}/contract`, 'POST', { signature: PNG })).status, 201);
-    assert.equal((await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 200 })).status, 201);
-    // повторная оплата сверх остатка — нельзя
-    assert.equal((await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 10000 })).status, 409);
+    // договорились, ждём предоплату: заявка остаётся в «Запросе» и попадает в «К оплате»
+    const agreed = await act(t.admin, id, 'agree', { prepay: 200 });
+    assert.equal(agreed.data.status, 'review');
+    assert.equal(agreed.data.wait_prepay, 1);
+    assert.ok((await t.admin('/api/repairs?pay=1')).data.some((x) => x.id === id && x.due === 200 && x.category === 'Предоплата за ремонт'));
+    // ПКО «Предоплата» по заявке — заявка сама уходит в ремонт
+    const paid = await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 200, category: 'Предоплата за ремонт' });
+    assert.equal(paid.status, 201);
+    assert.equal(paid.data.status, 'repair');
+    // оплата сверх остатка — нельзя
+    assert.equal((await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 10000 })).status, 400);
   } finally { close(); }
 });
 
-test('отказ возможен на каждом этапе до Завершено; причина обязательна; возврат или удержание', async () => {
+test('отказ возможен на каждом этапе до Выдано; причина обязательна; возврат или удержание', async () => {
   const { call, as, close } = await start();
   try {
     const t = await team(call, as);
     await fund(call, t.cash, 10000);
-    for (const stage of ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'done', 'final_pay']) {
+    for (const stage of ['new', 'check', 'review', 'wait', 'repair', 'parts', 'extra', 'done', 'paid']) {
       const id = (await newRepair(t.admin)).data.id;
       await driveTo(t, id, stage);
       assert.equal((await act(t.admin, id, 'refuse', {})).status, 400, `${stage}: без причины`);
@@ -176,9 +193,9 @@ test('отказ возможен на каждом этапе до Заверш
         assert.equal(rko.amount, refund);
       }
     }
-    // после Завершено отказ невозможен
+    // после Выдано отказ невозможен
     const id = (await newRepair(t.admin)).data.id;
-    await driveTo(t, id, 'closed');
+    await driveTo(t, id, 'issued');
     assert.equal((await act(t.admin, id, 'refuse', { reason: 'x' })).status, 409);
     // отчёты сходятся, возвраты не расход ОПиУ
     const rep = await reports(call);
@@ -339,7 +356,7 @@ test('баланс: активы = пассивы после смешанных 
   try {
     const t = await team(call, as);
     await fund(call, t.cash, 20000);
-    for (const stage of ['closed', 'final_pay', 'extra_pay', 'prepay', 'review']) await driveTo(t, (await newRepair(t.admin)).data.id, stage);
+    for (const stage of ['issued', 'paid', 'done', 'extra', 'wait', 'review']) await driveTo(t, (await newRepair(t.admin)).data.id, stage);
     const ref = (await newRepair(t.admin)).data.id;
     await driveTo(t, ref, 'repair');
     await act(t.admin, ref, 'refuse', { reason: 'Передумал', refund: 100, account_id: t.cash.id });
@@ -352,7 +369,8 @@ test('баланс: активы = пассивы после смешанных 
     const passive = b.liabilities_total + b.capital + b.retained_earnings - b.dividends + b.fx_total;
     assert.ok(Math.abs(b.assets_total - passive) < 0.01, `активы ${b.assets_total} ≠ пассивы ${passive}`);
     assert.equal(b.capital, 20000);
-    assert.ok(b.advances > 0, 'авансы клиентов в обязательствах');
+    assert.equal(b.advances, 0, 'выручка по кассе: авансов клиентов в балансе нет');
+    assert.ok(b.parts_stock < 900, 'проданные запчасти списаны со склада');
     assert.equal(b.salary_payable, 2600);
     const rep = await reports(call);
     assert.equal(rep.cashflow.reconciliation.diff, 0);
@@ -396,6 +414,87 @@ test('миграция: ПКО-0001 «Взнос в кассу на старт»
     assert.equal(db.prepare("SELECT category FROM cash_entries WHERE number = 'ПКО-0001'").get().category, 'Вклад учредителя / уставный капитал');
     assert.equal(db.prepare('SELECT status FROM repairs WHERE id = ?').get(rid).status, 'new');
     assert.equal(db.prepare('SELECT phone FROM clients WHERE id = ?').get(cl).phone, '+992 90 000 00 00');
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('предоплата: процент от накладной по умолчанию 20%, можно поменять процент или сумму; в ремонт без предоплаты — с причиной', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'review'); // накладная: 250 + 2×200 = 650
+    let r = (await t.admin(`/api/repairs/${id}`)).data;
+    assert.equal(r.total, 650);
+    assert.equal(r.prepay_pct, 20);
+    assert.equal(r.prepay, 130);
+    r = (await act(t.admin, id, 'set_prepay', { prepay_pct: 10 })).data;
+    assert.equal(r.prepay, 65);
+    r = (await act(t.admin, id, 'set_prepay', { prepay: 100 })).data;
+    assert.equal(r.prepay, 100);
+    assert.equal(r.prepay_manual, true);
+    assert.equal((await act(t.admin, id, 'set_prepay', { prepay: 1000 })).status, 400);
+    r = (await act(t.admin, id, 'set_prepay', { prepay_pct: '' })).data;
+    assert.equal(r.prepay, 0);
+    await act(t.admin, id, 'set_prepay', { prepay_pct: 20 });
+    assert.equal((await t.admin(`/api/repairs/${id}/contract`, 'POST', { signature: PNG })).status, 201);
+    // в ремонт сразу без внесённой предоплаты — только с причиной
+    assert.equal((await act(t.admin, id, 'agree', { mode: 'repair' })).status, 400);
+    const ok = await act(t.admin, id, 'agree', { mode: 'repair', reason: 'Постоянный клиент' });
+    assert.equal(ok.data.status, 'repair');
+    assert.ok(ok.data.log.some((l) => /Постоянный клиент/.test(l.note)));
+    assert.equal(ok.data.due, 0);
+  } finally { close(); }
+});
+
+test('выдача с долгом: администратор не может, руководитель — только с причиной', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'wait');
+    await driveTo(t, id, 'repair'); // внесено 300 из 650
+    assert.equal((await act(t.master, id, 'finish')).data.status, 'done');
+    const r = (await t.admin(`/api/repairs/${id}`)).data;
+    assert.equal(r.due, 350);
+    assert.ok((await t.admin('/api/repairs?pay=1')).data.some((x) => x.id === id && x.category === 'Оплата за ремонт'));
+    const byAdmin = await act(t.admin, id, 'issue');
+    assert.equal(byAdmin.status, 409);
+    assert.equal(byAdmin.data.code, 'debt');
+    assert.equal((await act(call, id, 'issue', {})).status, 400); // руководитель, но без причины
+    const forced = await act(call, id, 'issue', { reason: 'Оплатит завтра' });
+    assert.equal(forced.data.status, 'issued');
+    assert.ok(forced.data.log.some((l) => /Выдано с долгом 350/.test(l.note)));
+    // долг по-прежнему можно оплатить
+    assert.equal((await t.admin(`/api/repairs/${id}/pay`, 'POST', { account_id: t.cash.id, amount: 350 })).status, 201);
+    const rep = await reports(call);
+    assert.equal(rep.pnl.revenue, 650);
+    assert.equal(rep.cashflow.reconciliation.diff, 0);
+  } finally { close(); }
+});
+
+test('миграция статусов: Предоплата → Запрос (ждёт предоплату), Доплата → Ремонт, Оплата остатка и Завершено → Готово', async () => {
+  const { openDb } = await import('../db.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'eco-'));
+  try {
+    const file = join(dir, 'old.db');
+    let db = openDb(file);
+    const cl = Number(db.prepare("INSERT INTO clients (last_name, first_name, phone) VALUES ('А', 'Б', '+992 90 000 00 00')").run().lastInsertRowid);
+    const ids = {};
+    for (const [st, target, closed] of [['prepay', 300, null], ['extra_pay', 500, null], ['final_pay', 900, null], ['closed', 900, '2026-11-20']]) {
+      const car = Number(db.prepare("INSERT INTO cars (client_id, brand) VALUES (?, 'BYD')").run(cl).lastInsertRowid);
+      ids[st] = Number(db.prepare("INSERT INTO repairs (client_id, car_id, complaint, status, pay_target, closed_at, status_at, created_at) VALUES (?, ?, 'x', ?, ?, ?, '2026-11-01T10:00', '2026-11-01T10:00')").run(cl, car, st, target, closed).lastInsertRowid);
+    }
+    db.close();
+    db = openDb(file);
+    const get = (id) => db.prepare('SELECT status, wait_prepay, prepay_amount, closed_at FROM repairs WHERE id = ?').get(id);
+    assert.deepEqual({ ...get(ids.prepay) }, { status: 'review', wait_prepay: 1, prepay_amount: 300, closed_at: null });
+    assert.equal(get(ids.extra_pay).status, 'repair');
+    assert.equal(get(ids.final_pay).status, 'done');
+    assert.deepEqual({ ...get(ids.closed) }, { status: 'done', wait_prepay: 0, prepay_amount: null, closed_at: '2026-11-20' });
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

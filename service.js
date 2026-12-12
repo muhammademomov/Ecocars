@@ -1,4 +1,4 @@
-import { REPAIR_STATUSES, STATUS_OWNER, PAY_STATUSES, ROLES, SECTIONS, ROLE_SECTIONS, CAT, needsOffice, MASTER_REQUIRED, REFUSABLE, FINAL_STATUSES } from './db.js';
+import { REPAIR_STATUSES, OLD_STATUSES, STATUS_OWNER, PAY_STATUSES, ROLES, SECTIONS, ROLE_SECTIONS, CAT, needsOffice, MASTER_REQUIRED, REFUSABLE, FINAL_STATUSES } from './db.js';
 import { hashPassword, checkPassword, createSession, sessionCookie, publicUser, loginAllowed, loginFailed, loginOk, sectionsOf, can } from './auth.js';
 
 // Какой раздел нужен для запроса (см. SECTIONS в db.js). 'any' — любому, кто вошёл.
@@ -14,7 +14,7 @@ export const DEFAULT_SETTINGS = {
   company_details: 'г. Душанбе',
   company_inn: '',
   company_phone: '',
-  prepay_percent: 50,
+  prepay_percent: 20,
   warranty: '30 дней на работы, на запчасти по гарантии производителя',
   sms_mode: 'off',
   sms_url: '',
@@ -146,9 +146,17 @@ export function serviceRoutes(c) {
     const total = cents(list.filter((i) => i.stage !== 'parts_pending').reduce((t, i) => t + i.sum, 0));
     const pending = cents(list.filter((i) => i.stage === 'parts_pending').reduce((t, i) => t + i.sum, 0));
     const paid = cents(paidOf(r.id));
-    const due = PAY_STATUSES[r.status] ? Math.max(0, cents(r.pay_target - paid)) : 0;
-    return { items: list, total, pending_total: pending, paid, due, balance: cents(total - paid) };
+    // предоплата: сумма, вписанная вручную, или процент от суммы накладной (по умолчанию — из настроек)
+    const pct = r.prepay_amount != null ? null : (r.prepay_pct ?? settings().prepay_percent ?? 0);
+    const prepay = r.prepay_amount != null ? cents(r.prepay_amount) : cents(total * pct / 100);
+    // к оплате сейчас: предоплата (договорились, ждём кассу), доплата за запчасти (в ремонте) или остаток (готово и после)
+    const kind = payKind(r);
+    const target = kind === 'prepay' ? (r.wait_prepay ? prepay : 0) : kind === 'extra_pay' ? (r.pay_target || 0) : kind === 'final_pay' ? total : 0;
+    const due = Math.max(0, cents(target - paid));
+    return { items: list, total, pending_total: pending, paid, due, balance: cents(total - paid), prepay, prepay_pct: pct, prepay_manual: r.prepay_amount != null, pay_kind: due > 0.005 ? kind : '' };
   };
+  // какая оплата по заявке сейчас: до ремонта — предоплата, в ремонте — доплата за запчасти, после — оплата остатка
+  const payKind = (r) => (['new', 'check', 'review'].includes(r.status) ? 'prepay' : ['repair', 'parts'].includes(r.status) ? 'extra_pay' : ['done', 'issued'].includes(r.status) ? 'final_pay' : '');
   // Мастера — сотрудники с логином «Мастер» или со словом «мастер» в должности.
   const masters = () => db.prepare('SELECT id, full_name, position FROM employees WHERE dismissed_at IS NULL OR dismissed_at > ? ORDER BY full_name').all(todayStr())
     .filter((e) => /мастер/i.test(e.position) || db.prepare("SELECT 1 FROM users WHERE employee_id = ? AND role = 'master' AND active = 1").get(e.id))
@@ -186,7 +194,7 @@ export function serviceRoutes(c) {
     const car = db.prepare('SELECT brand, model, year, plate FROM cars WHERE id = ?').get(r.car_id);
     const m = money(r);
     return { id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], status_at: r.status_at, client_name: fullName(cl), phone: cl.phone,
-      car: { ...car, title: carTitle(car) }, total: m.total, paid: m.paid, due: m.due, items: m.items, category: PAY_STATUSES[r.status] ?? '', contract: contractOf(r.id) };
+      car: { ...car, title: carTitle(car) }, total: m.total, paid: m.paid, due: m.due, prepay: m.prepay, items: m.items, category: PAY_STATUSES[m.pay_kind] ?? '', contract: contractOf(r.id) };
   };
   const listView = (r) => {
     const cl = db.prepare('SELECT last_name, first_name, middle_name, phone, passport FROM clients WHERE id = ?').get(r.client_id);
@@ -194,7 +202,8 @@ export function serviceRoutes(c) {
     const m = money(r);
     return { id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], owner: STATUS_OWNER[r.status], status_at: r.status_at, created_at: r.created_at,
       closed_at: r.closed_at, client_id: r.client_id, client_name: fullName(cl), phone: cl.phone, car: { ...car, title: carTitle(car) }, master_id: r.master_id,
-      master_name: masterName(r.master_id), complaint: r.complaint, total: m.total, paid: m.paid, due: m.due, balance: m.balance, pending_total: m.pending_total, ...flags(r) };
+      master_name: masterName(r.master_id), complaint: r.complaint, total: m.total, paid: m.paid, due: m.due, balance: m.balance, pending_total: m.pending_total,
+      prepay: m.prepay, wait_prepay: r.wait_prepay, pay_kind: m.pay_kind, ...flags(r) };
   };
 
   const log = (r, to, me, note) => db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_id, user_name, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -203,8 +212,11 @@ export function serviceRoutes(c) {
     const master = extra.master_id !== undefined ? extra.master_id : r.master_id;
     if (MASTER_REQUIRED.includes(to) && !master) throw new HttpError(400, `В статусе «${REPAIR_STATUSES[to]}» у заявки должен быть мастер: выберите мастера`, 'master');
     const sets = { status: to, status_at: now(), ...extra };
-    if (['closed', 'refused'].includes(to)) sets.closed_at = todayStr();
-    else if (to !== 'issued') sets.closed_at = null;
+    if (to !== 'review') sets.wait_prepay = 0;
+    // closed_at — день, когда запчасти списаны в себестоимость (выдача) или клиент отказался
+    if (to === 'refused') sets.closed_at = todayStr();
+    else if (to === 'issued') sets.closed_at = r.closed_at ?? todayStr();
+    else if (to !== 'done') sets.closed_at = null;
     const cols = Object.keys(sets);
     db.prepare(`UPDATE repairs SET ${cols.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...cols.map((k) => sets[k]), r.id);
     log(r, to, me, note);
@@ -262,18 +274,31 @@ export function serviceRoutes(c) {
       addItems(r.id, list, 'check');
       return setStatus(r, 'review', me, '', { diagnosis: text(diagnosis) });
     } },
-    // клиент согласился: администратор назначает ответственного мастера (по умолчанию — мастер диагностики) и предоплату
+    // клиент согласился: администратор назначает ответственного мастера (по умолчанию — мастер диагностики).
+    // «Ждать предоплату» — заявка остаётся в «Запросе» и появляется в «К оплате»; касса примет предоплату — заявка уйдёт в ремонт сама.
+    // «В ремонт сразу» — без предоплаты, причина обязательна (если предоплата не внесена).
     agree: { roles: OFFICE, from: ['review'], run: (r, b, me) => {
-      const { total, paid } = money(r);
+      needContract(r);
+      if (b.prepay_pct !== undefined || b.prepay !== undefined) applyPrepay(r, b);
+      r = getRepair(r.id);
+      const { paid, prepay } = money(r);
       const master = pickMaster(b, r);
-      const prepay = cents(num(b.prepay ?? 0, 'Предоплата'));
-      if (prepay > total + 0.005) throw new HttpError(400, 'Предоплата больше суммы ремонта');
       const who = master !== r.master_id ? `, ответственный мастер ${masterName(master)}` : '';
-      if (prepay <= paid + 0.005) {
-        needContract(r);
-        return setStatus(r, 'repair', me, `${prepay ? `Предоплата ${prepay}` : 'Без предоплаты'}${who}`, { pay_target: prepay, master_id: master });
+      if (prepay <= paid + 0.005) return setStatus(r, 'repair', me, `Договорились. ${prepay ? `Предоплата ${prepay} внесена` : 'Без предоплаты'}${who}`, { master_id: master, pay_target: paid });
+      if (b.mode === 'repair') {
+        const reason = str(b.reason, 'Почему в ремонт без предоплаты');
+        return setStatus(r, 'repair', me, `Договорились. В ремонт без предоплаты ${cents(prepay - paid)} сомони. Причина: ${reason}${who}`, { master_id: master, pay_target: paid });
       }
-      return setStatus(r, 'prepay', me, `Предоплата ${prepay}${who}`, { pay_target: prepay, master_id: master });
+      db.prepare('UPDATE repairs SET wait_prepay = 1, master_id = ?, status_at = ? WHERE id = ?').run(master, now(), r.id);
+      log(r, 'review', me, `Договорились. Ждём предоплату ${cents(prepay - paid)} сомони${who}`);
+      return getRepair(r.id);
+    } },
+    // предоплата: процент от суммы накладной или сумма вручную; пусто — без предоплаты
+    set_prepay: { roles: ['repairs', 'topay', 'cash'], from: ['new', 'check', 'review'], run: (r, b, me) => {
+      applyPrepay(r, b);
+      const m = money(getRepair(r.id));
+      log(r, r.status, me, `Предоплата: ${m.prepay_manual ? `${m.prepay} сомони` : `${m.prepay_pct}% = ${m.prepay} сомони`}`);
+      return getRepair(r.id);
     } },
     // отказ клиента: причина обязательна; оплаченное можно вернуть (РКО «Возврат клиенту») или оставить за диагностику
     refuse: { roles: OFFICE, from: REFUSABLE, run: (r, b, me) => {
@@ -311,7 +336,7 @@ export function serviceRoutes(c) {
       const amount = cents(num(b.amount ?? pending, 'Доплата'));
       if (amount > total + pending - paid + 0.005) throw new HttpError(400, 'Доплата больше остатка по заявке');
       if (amount <= 0.005) return setStatus(r, 'repair', me, `Запчасти покупает сервис (накладная на запчасти №${r.id}-${batch}), без доплаты`, { parts_mode: 'service' });
-      return setStatus(r, 'extra_pay', me, `Запчасти покупает сервис (накладная на запчасти №${r.id}-${batch}). Доплата ${amount}`, { pay_target: cents(paid + amount), parts_mode: 'service' });
+      return setStatus(r, 'repair', me, `Запчасти покупает сервис (накладная на запчасти №${r.id}-${batch}). Доплата ${amount} — к оплате в кассе`, { pay_target: cents(paid + amount), parts_mode: 'service' });
     } },
     // клиент привезёт запчасть сам: доплаты нет, ждём запчасть
     parts_client: { roles: OFFICE, from: ['parts'], run: (r, b, me) => {
@@ -332,15 +357,17 @@ export function serviceRoutes(c) {
       return setStatus(r, 'repair', me, text(b.note) || 'Клиент отказался от запчасти, ремонт продолжается без неё', { parts_mode: '' });
     } },
     finish: { roles: ['master', 'repairs'], from: ['repair'], run: (r, b, me) => setStatus(r, 'done', me, text(b.note), b.note ? { master_note: text(b.note) } : {}) },
-    to_payment: { roles: OFFICE, from: ['done'], run: (r, b, me) => {
-      const { total, paid } = money(r);
-      if (paid >= total - 0.005) return setStatus(r, 'closed', me, 'Всё оплачено заранее', { pay_target: total });
-      return setStatus(r, 'final_pay', me, '', { pay_target: total });
-    } },
-    issue: { roles: OFFICE, from: ['closed', 'refused'], run: (r, b, me) => {
+    // выдача: всё оплачено — выдаёт администратор; с долгом — только руководитель и с причиной
+    issue: { roles: OFFICE, from: ['done', 'refused'], run: (r, b, me) => {
       if (r.status === 'refused') { // машину отдают и после отказа: статус остаётся «Отказался», в истории отмечается выдача
         log(r, r.status, me, 'Машина выдана клиенту');
         return getRepair(r.id);
+      }
+      const { balance } = money(r);
+      if (balance > 0.005) {
+        if (me.role !== 'director') throw new HttpError(409, `Клиент не доплатил ${balance} сомони. Выдать машину с долгом может только руководитель`, 'debt');
+        const reason = str(b.reason, 'Почему выдаём с долгом');
+        return setStatus(r, 'issued', me, `Выдано с долгом ${balance} сомони. Причина: ${reason}`);
       }
       return setStatus(r, 'issued', me, text(b.note));
     } },
@@ -352,12 +379,25 @@ export function serviceRoutes(c) {
       const reason = str(b.reason, 'Причина смены статуса');
       const extra = {};
       if (b.master_id) extra.master_id = pickMaster(b, r);
-      const { total, paid } = money(r);
-      if (to === 'final_pay') extra.pay_target = total;
+      const { paid } = money(r);
       if (to === 'refused') { extra.kept_amount = paid; extra.refusal_reason = text(reason, 500); } else extra.kept_amount = 0;
-      if (b.pay_target !== undefined && b.pay_target !== '' && PAY_STATUSES[to]) extra.pay_target = cents(num(b.pay_target, 'Сумма к оплате'));
+      if (b.pay_target !== undefined && b.pay_target !== '' && ['repair', 'parts'].includes(to)) extra.pay_target = cents(num(b.pay_target, 'Доплата к оплате'));
       return setStatus(r, to, me, `Вручную: «${REPAIR_STATUSES[r.status]}» → «${REPAIR_STATUSES[to]}». Причина: ${reason}`, extra);
     } },
+  };
+
+  const applyPrepay = (r, b) => {
+    const blank = (v) => v === undefined || v === null || v === '';
+    if (!blank(b.prepay) && b.prepay_pct === undefined) { // сумма вручную
+      const { total } = money(r);
+      const amount = cents(num(b.prepay, 'Предоплата'));
+      if (amount > total + 0.005) throw new HttpError(400, `Предоплата больше суммы по накладной (${total} сомони)`);
+      db.prepare('UPDATE repairs SET prepay_amount = ?, prepay_pct = NULL WHERE id = ?').run(amount, r.id);
+    } else {
+      const pct = blank(b.prepay_pct) ? 0 : num(b.prepay_pct, 'Процент предоплаты');
+      if (pct > 100) throw new HttpError(400, 'Процент предоплаты не больше 100');
+      db.prepare('UPDATE repairs SET prepay_pct = ?, prepay_amount = NULL WHERE id = ?').run(pct, r.id);
+    }
   };
 
   // ---------- SMS ----------
@@ -367,7 +407,7 @@ export function serviceRoutes(c) {
     const s = settings();
     return {
       компания: s.company_name, номер: String(r.id), авто: [v.car.brand, v.car.model].filter(Boolean).join(' '), госномер: v.car.plate || '—',
-      сумма: money2(v.total), предоплата: money2(r.status === 'prepay' ? r.pay_target : v.paid), доплата: money2(v.pending_total || v.due), остаток: money2(Math.max(0, v.balance)), клиент: v.client.full_name,
+      сумма: money2(v.total), предоплата: money2(v.prepay), доплата: money2(v.pending_total || v.due), остаток: money2(Math.max(0, v.balance)), клиент: v.client.full_name,
     };
   };
   const smsPhone = (p) => {
@@ -400,7 +440,7 @@ export function serviceRoutes(c) {
       номер: `${r.id}`, дата: fmtD(todayStr()), компания: s.company_name, клиент: v.client.full_name, дата_рождения: fmtD(v.client.birth_date),
       паспорт: [v.client.passport, v.client.passport_issued].filter(Boolean).join(', ') || '—', телефон: v.client.phone || '—',
       авто: v.car.title, vin: v.car.vin || '—', госномер: v.car.plate || '—', техпаспорт: v.car.tech_passport || '—', пробег: r.mileage ?? '—',
-      работы: list, сумма: money2(v.total), предоплата: money2(r.pay_target || 0), гарантия: s.warranty, администратор: me.full_name, реквизиты: s.company_details,
+      работы: list, сумма: money2(v.total), предоплата: money2(v.prepay), гарантия: s.warranty, администратор: me.full_name, реквизиты: s.company_details,
       инн: s.company_inn || '—', тел_компании: s.company_phone || '—',
     });
   };
@@ -420,8 +460,8 @@ export function serviceRoutes(c) {
     }) };
   };
   const mineList = (me) => (me.role === 'director'
-    ? db.prepare("SELECT * FROM repairs WHERE master_id IS NOT NULL AND status NOT IN ('issued', 'refused', 'closed') ORDER BY status_at DESC").all()
-    : db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused', 'closed') ORDER BY status_at DESC").all(me.employee_id ?? -1)).map(masterView);
+    ? db.prepare("SELECT * FROM repairs WHERE master_id IS NOT NULL AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all()
+    : db.prepare("SELECT * FROM repairs WHERE master_id = ? AND status NOT IN ('issued', 'refused') ORDER BY status_at DESC").all(me.employee_id ?? -1)).map(masterView);
 
   const R = (method, re, roles, handler) => [method, re, handler, roles];
   return [
@@ -523,6 +563,7 @@ export function serviceRoutes(c) {
     R('GET', /^\/api\/service\/meta$/, ALL, () => {
       const s = settings();
       return {
+        old_statuses: OLD_STATUSES,
         statuses: Object.entries(REPAIR_STATUSES).map(([key, label]) => ({ key, label, owner: STATUS_OWNER[key], needs_office: needsOffice(key), master_required: MASTER_REQUIRED.includes(key), refusable: REFUSABLE.includes(key) })),
         roles: Object.entries(ROLES).map(([key, label]) => ({ key, label })),
         masters: masters(), sections: Object.entries(SECTIONS).map(([key, label]) => ({ key, label })), role_sections: ROLE_SECTIONS,
@@ -546,7 +587,10 @@ export function serviceRoutes(c) {
     R('POST', /^\/api\/clients\/check$/, ['clients', 'repairs'], (_, body) => ({ matches: findDuplicates(formatPhone(body.phone), body.car ? { vin: text(body.car.vin, 20).toUpperCase(), plate: text(body.car.plate, 20) } : null, Number(body.except_id) || null) })),
     R('GET', /^\/api\/clients\/(\d+)$/, ['clients', 'repairs'], ([id]) => {
       const cl = clientView(getClient(id));
-      return { ...cl, repairs: db.prepare('SELECT * FROM repairs WHERE client_id = ? ORDER BY id DESC').all(id).map(listView),
+      // история оплат клиента: предоплаты, доплаты, оплаты остатка и возвраты по всем его заявкам
+      const payments = db.prepare(`SELECT e.id, e.repair_id, e.kind, e.number, e.entry_date, e.amount_tjs, e.category FROM cash_entries e JOIN repairs r ON r.id = e.repair_id
+        WHERE r.client_id = ? AND e.annulled = 0 ORDER BY e.entry_date DESC, e.id DESC`).all(id);
+      return { ...cl, payments, repairs: db.prepare('SELECT * FROM repairs WHERE client_id = ? ORDER BY id DESC').all(id).map(listView),
         sms: db.prepare('SELECT * FROM sms_log WHERE client_id = ? ORDER BY id DESC').all(id) };
     }),
     R('POST', /^\/api\/clients$/, ['clients', 'repairs'], (_, body) => tx(() => {
@@ -593,7 +637,7 @@ export function serviceRoutes(c) {
 
     // --- заявки ---
     R('GET', /^\/api\/repairs$/, ALL, (_, __, q, me) => {
-      const payList = () => db.prepare("SELECT * FROM repairs WHERE status IN ('prepay', 'extra_pay', 'final_pay') ORDER BY status_at").all().map(cashierView);
+      const payList = () => db.prepare("SELECT * FROM repairs WHERE status <> 'refused' ORDER BY status_at").all().filter((r) => money(r).due > 0.005).map(cashierView);
       if (q.get('pay') && (can(me, 'topay') || can(me, 'repairs'))) return payList();
       if (q.get('mine') && can(me, 'master')) return mineList(me);
       if (level(me) !== 'full') {
@@ -607,7 +651,7 @@ export function serviceRoutes(c) {
     R('GET', /^\/api\/repairs\/(\d+)$/, ALL, ([id], __, ___, me) => {
       const r = getRepair(id);
       ownRepair(r, me);
-      if (level(me) === 'pay' && !PAY_STATUSES[r.status]) throw new HttpError(403, 'Заявка не ждёт оплаты');
+      if (level(me) === 'pay' && !(money(r).due > 0.005)) throw new HttpError(403, 'Заявка не ждёт оплаты');
       return viewFor(r, me);
     }),
     // Новая заявка создаётся в статусе «Новый», без мастера. Паспорт клиента обязателен.
@@ -636,7 +680,7 @@ export function serviceRoutes(c) {
         if (Number(body.client_id) && body.force_new !== true) rejectDuplicates(findDuplicates(null, carIn, clientId));
         carId = insertCar(clientId, carIn);
       }
-      const open = db.prepare("SELECT id FROM repairs WHERE car_id = ? AND status NOT IN ('issued', 'refused', 'closed')").get(carId);
+      const open = db.prepare("SELECT id FROM repairs WHERE car_id = ? AND status NOT IN ('issued', 'refused')").get(carId);
       if (open) throw new HttpError(409, `По этой машине уже есть открытая заявка №${open.id}`);
       const mileage = body.mileage === '' || body.mileage == null ? null : Math.round(num(body.mileage, 'Пробег'));
       const id = Number(db.prepare('INSERT INTO repairs (client_id, car_id, complaint, mileage, status_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -660,7 +704,7 @@ export function serviceRoutes(c) {
     // администратор правит накладную (цены, строки, закупочную цену запчастей) до оплаты остатка
     R('PUT', /^\/api\/repairs\/(\d+)\/items$/, OFFICE, ([id], body) => tx(() => {
       const r = getRepair(id);
-      need(r, ['check', 'review', 'repair', 'parts', 'done', 'prepay', 'extra_pay'], 'Изменить накладную нельзя');
+      need(r, ['check', 'review', 'repair', 'parts', 'done'], 'Изменить накладную нельзя');
       const list = Array.isArray(body.items) ? body.items : null;
       if (!list) throw new HttpError(400, 'Список работ указан неверно');
       const keep = new Set();
@@ -696,19 +740,25 @@ export function serviceRoutes(c) {
       return new Reply(201, comments(r.id));
     }),
     // оплата в кассе: приходный ордер привязывается к заявке; когда нужная сумма собрана, заявка идёт дальше сама
-    R('POST', /^\/api\/repairs\/(\d+)\/pay$/, MONEY, ([id], body, __, me) => tx(() => {
+    // Принять оплату можно из «К оплате», из карточки заявки и из ПКО в кассе (статья «Предоплата / Доплата / Оплата за ремонт» + номер заявки).
+    R('POST', /^\/api\/repairs\/(\d+)\/pay$/, ['topay', 'cash'], ([id], body, __, me) => tx(() => {
       const r = getRepair(id);
-      need(r, Object.keys(PAY_STATUSES), 'Оплата не ожидается');
+      if (r.status === 'refused') throw new HttpError(409, 'Клиент отказался от ремонта: оплата не принимается');
       needContract(r);
       const v = fullView(r);
-      const f = cashFields({ ...body, entry_date: todayStr(), category: PAY_STATUSES[r.status], counterparty: v.client.full_name, responsible: me.full_name,
-        description: `Заявка №${r.id}: ${v.car.title}${v.car.plate ? `, ${v.car.plate}` : ''}` }, 'income');
+      if (v.balance <= 0.005) throw new HttpError(409, 'По заявке всё оплачено');
+      const kinds = Object.values(PAY_STATUSES);
+      const category = kinds.includes(body.category) ? body.category : (PAY_STATUSES[payKind(r)] ?? PAY_STATUSES.final_pay);
+      const note = text(body.note, 200);
+      const f = cashFields({ ...body, entry_date: todayStr(), category, counterparty: v.client.full_name, responsible: me.full_name,
+        description: `Заявка №${r.id}: ${v.car.title}${v.car.plate ? `, ${v.car.plate}` : ''}${note ? `. ${note}` : ''}` }, 'income');
       if (f.amount_tjs > cents(v.total - v.paid) + 0.005) throw new HttpError(400, `Сумма больше остатка по заявке (${cents(v.total - v.paid)} сомони)`);
       const cashId = insertCash('income', f);
       db.prepare('UPDATE cash_entries SET repair_id = ? WHERE id = ?').run(r.id, cashId);
       const paid = cents(paidOf(r.id));
       let next = getRepair(r.id);
-      if (paid >= r.pay_target - 0.005) next = setStatus(r, r.status === 'final_pay' ? 'closed' : 'repair', me, `Оплачено ${f.amount_tjs}`);
+      if (r.status === 'review' && r.wait_prepay && paid >= v.prepay - 0.005) next = setStatus(r, 'repair', me, `Предоплата внесена: ${f.amount_tjs} сомони`);
+      else log(r, r.status, me, `${category}: ${f.amount_tjs} сомони`);
       const receipt = db.prepare('SELECT number, entry_date, amount, amount_tjs, category FROM cash_entries WHERE id = ?').get(cashId);
       const s = settings();
       return new Reply(201, { receipt: { ...receipt, client: v.client.full_name, car: v.car.title, plate: v.car.plate, repair_id: r.id, total: v.total, paid, left: cents(v.total - paid), cashier: me.full_name, company: s.company_name, company_details: s.company_details },

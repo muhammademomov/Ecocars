@@ -480,22 +480,23 @@ export function createApp(db) {
       no_cost: rows.filter((l) => l.kind === 'part' && l.price > 0 && !(l.cost > 0)).length };
   };
 
+  const f0 = (entries, k) => entries.filter((e) => e.k === k);
   const periodFlows = (from, to) => {
     const sal = salaryCashIds();
     const entries = db.prepare('SELECT * FROM cash_entries WHERE entry_date BETWEEN ? AND ?').all(from, to).map((e) => ({ ...e, k: kindOf(e, sal) }));
     const sumK = (k) => entries.filter((e) => e.k === k).reduce((t, e) => t + e.amount_tjs, 0);
     const assets = db.prepare('SELECT * FROM fixed_assets').all();
-    const closed = db.prepare("SELECT id FROM repairs WHERE status IN ('closed', 'issued') AND closed_at BETWEEN ? AND ?").all(from, to).map((r) => r.id);
+    // Выручка — по деньгам в кассе: оплата клиента по заявке считается в день ПКО, возврат клиенту уменьшает выручку в день РКО.
+    // Себестоимость запчастей списывается, когда машину выдали (closed_at у «Готово»/«Выдано»).
+    const closed = db.prepare("SELECT id FROM repairs WHERE status <> 'refused' AND closed_at BETWEEN ? AND ?").all(from, to).map((r) => r.id);
     const lines = lineSums(closed);
-    const kept = db.prepare("SELECT COALESCE(SUM(kept_amount), 0) AS s FROM repairs WHERE status = 'refused' AND closed_at BETWEEN ? AND ?").get(from, to).s;
-    const refunds = sumK('refund'); // возврат без заявки уменьшает выручку
+    const kept = 0;
+    const refunds = sumK('refund') + sumK('refund_repair');
     const revenueLines = [
-      ...(lines.works ? [{ name: 'Ремонт: работы', amount: lines.works }] : []),
-      ...(lines.parts ? [{ name: 'Ремонт: запчасти', amount: lines.parts }] : []),
-      ...(kept ? [{ name: 'Диагностика (клиент отказался от ремонта)', amount: kept }] : []),
-      ...(refunds ? [{ name: 'Возвраты клиентам без заявки', amount: -refunds }] : []),
+      ...group(f0(entries, 'repair'), (e) => `Ремонт: ${(e.category || 'оплата клиента').toLowerCase()}`, (e) => e.amount_tjs),
+      ...(refunds ? [{ name: 'Возвраты клиентам', amount: -refunds }] : []),
     ];
-    const revenue = lines.works + lines.parts + kept - refunds;
+    const revenue = sumK('repair') - refunds;
     const cogs = lines.cogs;
     // зарплата по начислению: начисленная зарплата и премии с датой начисления в периоде
     const payroll = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM employee_payments WHERE kind IN ('salary', 'bonus') AND paid_at BETWEEN ? AND ?").get(from, to).s;
@@ -521,17 +522,9 @@ export function createApp(db) {
 
   // Положение на конец дня: долги клиентов, авансы клиентов, склад запчастей, долг по зарплате, вклады и выплаты учредителю.
   const positions = (day) => {
-    const paid = new Map(db.prepare(`SELECT repair_id, SUM(CASE WHEN kind = 'income' THEN amount_tjs WHEN category = ? THEN -amount_tjs ELSE 0 END) AS s
-      FROM cash_entries WHERE repair_id IS NOT NULL AND entry_date <= ? GROUP BY repair_id`).all(CAT.refund, day).map((r) => [r.repair_id, r.s]));
-    let receivable = 0; let advances = 0;
-    const done = [];
-    for (const r of db.prepare('SELECT id, status, closed_at, kept_amount FROM repairs').all()) {
-      let earned = 0;
-      if (['closed', 'issued'].includes(r.status) && r.closed_at && r.closed_at <= day) { done.push(r.id); earned = db.prepare("SELECT COALESCE(SUM(ROUND(quantity * price, 2)), 0) AS s FROM repair_items WHERE repair_id = ? AND stage <> 'parts_pending'").get(r.id).s; }
-      if (r.status === 'refused' && r.closed_at && r.closed_at <= day) earned = r.kept_amount;
-      const diff = cents((paid.get(r.id) ?? 0) - earned);
-      if (diff > 0) advances += diff; else receivable -= diff;
-    }
+    // выручка считается по кассе, поэтому долгов клиентов и авансов клиентов в балансе нет (долги видны в заявках)
+    const receivable = 0; const advances = 0;
+    const done = db.prepare("SELECT id FROM repairs WHERE status <> 'refused' AND closed_at IS NOT NULL AND closed_at <= ?").all(day).map((r) => r.id);
     const sum = (sql, ...a) => db.prepare(sql).get(...a).s;
     const partsBought = sum('SELECT COALESCE(SUM(amount_tjs), 0) AS s FROM cash_entries WHERE kind = \'expense\' AND category = ? AND entry_date <= ?', CAT.parts, day);
     const inventory = cents(partsBought - lineSums(done).cogs);

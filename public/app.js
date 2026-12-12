@@ -56,6 +56,9 @@ function busy(btn, on) {
 function openForm(title, build, onSubmit, submitLabel = 'Сохранить', onCancel = null) {
   const err = h('div', { class: 'error' });
   const form = h('form', { method: 'dialog' });
+  // пустые части формы (null/false) не выводим текстом
+  const append = form.append.bind(form);
+  form.append = (...parts) => append(...parts.filter((x) => x != null && x !== false));
   const collect = build(form);
   const submit = h('button', { type: 'submit', class: 'primary' }, submitLabel);
   form.append(err, h('div', { class: 'dialog-actions' },
@@ -451,6 +454,27 @@ async function renderCash() {
         if (isNew) newCategory.focus();
       });
       catHint.textContent = CAT_HINT[e?.category] ?? '';
+      // Оплата клиента по заявке: статья «Предоплата / Доплата / Оплата за ремонт» + номер заявки. Деньги попадут в заявку и в историю клиента.
+      const PAY_CATS = ['Предоплата за ремонт', 'Доплата за запчасти', 'Оплата за ремонт'];
+      const repairSel = h('select', {}, h('option', { value: '' }, '— выберите заявку —'));
+      const repairField = h('div', { class: 'field', hidden: true }, h('label', {}, 'Заявка'), repairSel,
+        h('div', { class: 'hint' }, 'Оплата запишется в заявку и в историю клиента. Предоплата сама отправит машину мастеру в ремонт.'));
+      let repairsLoaded = false;
+      const syncRepair = async () => {
+        const on = income && !e && PAY_CATS.includes(category.value);
+        repairField.hidden = !on; repairSel.required = on;
+        if (!on || repairsLoaded) return;
+        repairsLoaded = true;
+        const list = await api('/repairs').catch(() => api('/repairs?pay=1')).catch(() => []);
+        repairSel.append(...list.filter((r) => r.status !== 'refused' && (r.balance ?? r.due) > 0.005)
+          .map((r) => h('option', { value: r.id, 'data-client': r.client_name, 'data-due': r.due || r.balance },
+            `№${r.id} · ${r.client_name} · ${r.car.title}${r.car.plate ? ` ${r.car.plate}` : ''} · ${r.due ? `к оплате ${money(r.due)}` : `остаток ${money(r.balance)}`}`)));
+      };
+      category.addEventListener('change', syncRepair);
+      repairSel.addEventListener('change', () => {
+        const o = repairSel.selectedOptions[0];
+        if (o?.value) { counterparty.value = o.dataset.client ?? ''; if (!amount.value) amount.value = o.dataset.due ?? ''; }
+      });
       const counterparty = h('input', { value: e?.counterparty ?? '', placeholder: income ? 'От кого деньги' : 'Кому заплатили (необязательно)' });
       const responsible = h('input', { required: true, value: e?.responsible ?? me.full_name, list: 'dl-cash-people', placeholder: income ? 'Кто принял' : 'Кто отвечает за расход' });
       const usable = accounts.filter((a) => a.active || a.id === e?.account_id);
@@ -496,6 +520,7 @@ async function renderCash() {
         h('div', { class: 'row two' }, h('div', { class: 'field' }, h('label', {}, income ? 'Куда пришли деньги' : 'Откуда деньги'), method), field('Валюта', currencySel)),
         rateField, convHint,
         h('div', { class: 'field' }, h('label', {}, 'Статья'), category, newCategory, catHint),
+        repairField,
         field(income ? 'От кого' : 'Получатель', counterparty),
         field(income ? 'Кто принял' : 'Ответственный', responsible),
         field('Описание', description),
@@ -503,10 +528,18 @@ async function renderCash() {
         h('datalist', { id: 'dl-cash-people' }, people.map((n) => h('option', { value: n }))));
       reveal = (code) => { if (code === 'balance') forceRow.hidden = false; if (code === 'backdate') backRow.hidden = false; };
       syncAccount();
-      return () => ({ kind, entry_date: date.value, amount: amount.value, category: category.value === NEW ? newCategory.value : category.value, account_id: account()?.id ?? Number(method.value),
+      return () => ({ repair_id: repairField.hidden ? null : Number(repairSel.value) || null, kind, entry_date: date.value, amount: amount.value, category: category.value === NEW ? newCategory.value : category.value, account_id: account()?.id ?? Number(method.value),
         currency: currencySel.value, rate: currencySel.value === 'TJS' ? 1 : rate.value, counterparty: counterparty.value, responsible: responsible.value, description: description.value,
         force: force.checked, backdate_ok: back.checked });
     }, async (data) => {
+      if (data.repair_id) {
+        if (data.currency !== 'TJS') throw new Error('Оплату по заявке принимайте в сомони');
+        if (data.entry_date !== today()) throw new Error('Оплата по заявке проводится сегодняшним числом');
+        const out = await api(`/repairs/${data.repair_id}/pay`, 'POST', { account_id: data.account_id, amount: data.amount, category: data.category, note: data.description });
+        toast(`${out.receipt.number}: оплата по заявке №${data.repair_id}. Заявка: ${out.status_label}`);
+        route();
+        return;
+      }
       try { await api(e ? `/cash/${e.id}` : '/cash', e ? 'PUT' : 'POST', data); } catch (err) { reveal(err.code); throw err; }
       toast('Сохранено');
       route();

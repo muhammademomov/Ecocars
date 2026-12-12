@@ -75,13 +75,13 @@ export function loadDemo(db) {
     [1, m2, 'issued', 24 * 14, 'Не заряжается от Type 2', 'Неисправен бортовой зарядник', [W('Ремонт OBC', 1200), W('Диагностика высоковольтной системы', 300)], 750],
     [2, m1, 'issued', 24 * 9, 'Скрип при торможении', 'Износ передних колодок', [W('Замена колодок', 200), P('Колодки передние', 650)], 400],
     [3, m2, 'issued', 24 * 5, 'Плановое ТО', 'ТО-2', [W('ТО: проверка систем', 400), P('Салонный фильтр', 180), P('Тормозная жидкость', 120)], 0],
-    [4, m1, 'closed', 30, 'Ошибка батареи на панели', 'Разбаланс ячеек', [W('Балансировка батареи', 900), W('Обновление ПО BMS', 300)], 600],
-    [5, m2, 'final_pay', 6, 'Не работает кондиционер', 'Утечка фреона', [W('Поиск утечки и заправка', 450), P('Уплотнительное кольцо', 60, 2)], 300],
-    [6, m1, 'done', 4, 'Гул при движении', 'Износ подшипника ступицы', [W('Замена подшипника ступицы', 350), P('Подшипник ступицы', 520)], 400],
-    [7, m2, 'extra_pay', 26, 'Не открывается багажник', 'Привод багажника', [W('Ремонт привода багажника', 300)], 150, [P('Мотор привода багажника', 1100)]],
+    [4, m1, 'paid', 30, 'Ошибка батареи на панели', 'Разбаланс ячеек', [W('Балансировка батареи', 900), W('Обновление ПО BMS', 300)], 600],
+    [5, m2, 'done', 6, 'Не работает кондиционер', 'Утечка фреона', [W('Поиск утечки и заправка', 450), P('Уплотнительное кольцо', 60, 2)], 300],
+    [6, m1, 'done_unpaid', 4, 'Гул при движении', 'Износ подшипника ступицы', [W('Замена подшипника ступицы', 350), P('Подшипник ступицы', 520)], 400],
+    [7, m2, 'extra', 26, 'Не открывается багажник', 'Привод багажника', [W('Ремонт привода багажника', 300)], 150, [P('Мотор привода багажника', 1100)]],
     [8, m1, 'parts', 20, 'Течь охлаждающей жидкости', 'Течь патрубка контура батареи', [W('Замена патрубка', 250)], 125, [P('Патрубок охлаждения батареи', 380)]],
     [9, m2, 'repair', 22, 'Не работает камера заднего вида', 'Обрыв шлейфа камеры', [W('Ремонт проводки камеры', 280)], 0],
-    [10, m1, 'prepay', 2, 'Вибрация руля', 'Дисбаланс, износ рулевого наконечника', [W('Балансировка колёс', 160), W('Замена наконечника', 200), P('Рулевой наконечник', 340)], 350],
+    [10, m1, 'wait', 2, 'Вибрация руля', 'Дисбаланс, износ рулевого наконечника', [W('Балансировка колёс', 160), W('Замена наконечника', 200), P('Рулевой наконечник', 340)], 350],
     [11, m2, 'review', 1.5, 'Долго заряжается', 'Неисправен модуль DC-DC', [W('Замена модуля DC-DC', 600), P('Модуль DC-DC', 4200)]],
   ];
   const extraClients = [
@@ -103,38 +103,37 @@ export function loadDemo(db) {
 
   for (const [ci, master, status, hAgo, complaint, diagnosis, items, prepay = 0, parts = []] of plan) {
     const cl = clients[ci];
-    const total = sum(items) + (['extra_pay'].includes(status) ? sum(parts) : 0);
-    const steps = ['new', 'check', 'review'];
+    const total = sum(items) + (status === 'extra' ? sum(parts) : 0);
+    // demo-ключи: wait — договорились, ждём предоплату; extra — доплата за запчасти; done_unpaid — готово, остаток не оплачен;
+    // paid — готово и всё оплачено; issued — выдано
+    const real = { wait: 'review', extra: 'repair', done_unpaid: 'done', paid: 'done' }[status] ?? status;
     const t = (k) => hAgo - k * Math.max(0.15, hAgo / 12);
-    const r = ins('repairs', { client_id: cl.id, car_id: cl.car, master_id: master, status, complaint, mileage: 10000 + ci * 3170, diagnosis: status === 'check' ? '' : diagnosis,
+    const r = ins('repairs', { client_id: cl.id, car_id: cl.car, master_id: master, status: real, complaint, mileage: 10000 + ci * 3170, diagnosis: status === 'check' ? '' : diagnosis,
       master_note: parts.length ? 'Нужна запчасть, без неё не закончить' : '', pay_target: 0, status_at: stamp(0), created_by: admin, created_at: stamp(hAgo) });
     lines(r, items, 'check', t(2));
     log(r, null, 'new', admin, t(0)); log(r, 'new', 'check', admin, t(1)); log(r, 'check', 'review', 'm' + master, t(2));
     if (status === 'review') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(2)), r); continue; }
-    if (status === 'prepay') { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); sign(r, t(3)); db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(prepay, stamp(t(3)), r); continue; }
-    steps.push('prepay');
+    if (status === 'wait') { sign(r, t(3)); log(r, 'review', 'review', admin, t(3), `Договорились. Ждём предоплату ${prepay} сомони`); db.prepare('UPDATE repairs SET prepay_amount = ?, wait_prepay = 1, status_at = ? WHERE id = ?').run(prepay, stamp(t(3)), r); continue; }
     sign(r, t(3));
-    if (prepay) { log(r, 'review', 'prepay', admin, t(3), `Предоплата ${prepay}`); cash('income', cashAcc, prepay, t(4), PAY_STATUSES.prepay, cl.name, boss.full_name, { repair_id: r, description: `Заявка №${r}: ${carText(cl.car)}` }); log(r, 'prepay', 'repair', admin, t(4), `Оплачено ${prepay}`); }
-    else log(r, 'review', 'repair', admin, t(3), 'Без предоплаты');
+    if (prepay) { cash('income', cashAcc, prepay, t(4), PAY_STATUSES.prepay, cl.name, boss.full_name, { repair_id: r, description: `Заявка №${r}: ${carText(cl.car)}` }); log(r, 'review', 'repair', admin, t(4), `Договорились. Предоплата внесена: ${prepay} сомони`); db.prepare('UPDATE repairs SET prepay_amount = ? WHERE id = ?').run(prepay, r); }
+    else log(r, 'review', 'repair', admin, t(3), 'Договорились. Без предоплаты');
     let paid = prepay;
     if (parts.length) {
       lines(r, parts, status === 'parts' ? 'parts_pending' : 'parts', t(5), status === 'parts' ? null : 1);
       log(r, 'repair', 'parts', 'm' + master, t(5), 'Нужна запчасть');
       if (status === 'parts') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(5)), r); continue; }
-      log(r, 'parts', 'extra_pay', admin, t(6), `Запчасти покупает сервис (накладная на запчасти №${r}-1). Доплата ${sum(parts)}`);
+      log(r, 'parts', 'repair', admin, t(6), `Запчасти покупает сервис (накладная на запчасти №${r}-1). Доплата ${sum(parts)} — к оплате в кассе`);
       db.prepare("UPDATE repairs SET pay_target = ?, status_at = ?, parts_mode = 'service' WHERE id = ?").run(paid + sum(parts), stamp(t(6)), r);
-      continue; // extra_pay: ждёт доплату
+      continue; // extra: ремонт идёт, доплата к оплате
     }
     if (status === 'repair') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(4)), r); continue; }
     log(r, 'repair', 'done', 'm' + master, t(7));
-    if (status === 'done') { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(7)), r); continue; }
-    log(r, 'done', 'final_pay', admin, t(8));
-    if (status === 'final_pay') { db.prepare('UPDATE repairs SET pay_target = ?, status_at = ? WHERE id = ?').run(total, stamp(t(8)), r); continue; }
+    if (['done', 'done_unpaid'].includes(status)) { db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(7)), r); continue; }
     cash('income', ci % 2 ? bankAcc : cashAcc, total - paid, t(9), PAY_STATUSES.final_pay, cl.name, boss.full_name, { repair_id: r, description: `Заявка №${r}: ${carText(cl.car)}` });
+    log(r, 'done', 'done', admin, t(9), `${PAY_STATUSES.final_pay}: ${total - paid} сомони`);
     paid = total;
-    log(r, 'final_pay', 'closed', admin, t(9), `Оплачено ${total - prepay}`);
-    db.prepare('UPDATE repairs SET pay_target = ?, closed_at = ?, status_at = ? WHERE id = ?').run(total, day(t(9)), stamp(t(9)), r);
-    if (status === 'issued') { log(r, 'closed', 'issued', admin, t(10)); db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(10)), r); }
+    db.prepare('UPDATE repairs SET status_at = ? WHERE id = ?').run(stamp(t(9)), r);
+    if (status === 'issued') { log(r, 'done', 'issued', admin, t(10)); db.prepare('UPDATE repairs SET closed_at = ?, status_at = ? WHERE id = ?').run(day(t(10)), stamp(t(10)), r); }
   }
   extraClients.forEach((x, k) => {
     const cl = { id: ins('clients', { last_name: ['Тошев', 'Бобоева', 'Холов', 'Рустамов'][k], first_name: ['Илхом', 'Сабина', 'Парвиз', 'Азиз'][k], phone: `+992 98 555 3${k} ${k}${k}`, passport: `A 50${k}${k}${k}${k}${k}`, passport_issued: 'ОВД г. Душанбе' }) };

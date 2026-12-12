@@ -1,7 +1,7 @@
 // Раздел автосервиса EcoCars: заявки, клиенты, экран мастера, касса «К оплате», договор с подписью, SMS, пользователи.
 export function initService(ui) {
   const { h, api, toast, openForm, field, confirmDialog, money, fmt, fmtDate, today, view, dialog } = ui;
-  let meta = { statuses: [], masters: [], prepay_percent: 50, sms_templates: {} };
+  let meta = { statuses: [], old_statuses: {}, masters: [], prepay_percent: 20, sms_templates: {} };
   let me = null;
 
   const loadMeta = async () => { meta = await api('/service/meta'); return meta; };
@@ -15,7 +15,7 @@ export function initService(ui) {
     return `${Math.floor(hrs / 24)} дн ${hrs % 24} ч`;
   };
   const when = (s) => stamp(s)?.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) ?? '';
-  const label = (k) => meta.statuses.find((s) => s.key === k)?.label ?? k;
+  const label = (k) => meta.statuses.find((s) => s.key === k)?.label ?? meta.old_statuses?.[k] ?? k;
   const badge = (k) => h('span', { class: `badge rs rs-${k}` }, label(k));
   // «застряла»: любая незакрытая заявка, которая дольше 3 часов в одном статусе (считает сервер)
   const late = (r) => !!r.late;
@@ -26,14 +26,11 @@ export function initService(ui) {
   const NEXT = {
     new: 'Выберите мастера и отправьте машину на диагностику.',
     check: 'Диагностика: мастер осматривает машину. Как только он напишет осмотр и цену, заявка вернётся к вам.',
-    review: 'Запрос: позвоните клиенту, скажите диагноз и цену. Подпишите договор и отметьте ответ клиента.',
-    prepay: 'Клиент вносит предоплату в кассе. После оплаты ответственный мастер получит машину в ремонт.',
+    review: 'Запрос: позвоните клиенту, скажите диагноз, цену и предоплату. Подпишите договор и нажмите «Договорились».',
+    wait: 'Договорились. Ждём предоплату: клиент вносит её в кассе (ПКО «Предоплата за ремонт» с номером заявки), и машина сама уйдёт мастеру в ремонт.',
     repair: 'Машина в ремонте у мастера.',
     parts: 'Мастеру нужна запчасть. Позвоните клиенту: запчасть покупает сервис (с доплатой) или клиент привезёт сам.',
-    extra_pay: 'Клиент вносит доплату за запчасть в кассе. После оплаты ремонт продолжится.',
-    done: 'Ремонт готов. Позвоните клиенту (или отправьте SMS) и отправьте на оплату остатка.',
-    final_pay: 'Клиент оплачивает остаток в кассе.',
-    closed: 'Завершено: всё оплачено. Выдайте машину клиенту.',
+    done: 'Ремонт готов. Позвоните клиенту (или отправьте SMS). Клиент оплачивает остаток в кассе и забирает машину.',
     issued: 'Машина выдана клиенту. Заявка закрыта.',
     refused: 'Клиент отказался от ремонта.',
   };
@@ -339,6 +336,20 @@ export function initService(ui) {
     }, 'Создать заявку');
   }
 
+  // Предоплата: процент от суммы накладной (по умолчанию из настроек) или сумма вручную. Пусто — без предоплаты.
+  function prepayInputs(r) {
+    const pct = h('input', { type: 'number', min: 0, max: 100, step: 'any', inputmode: 'decimal', value: r.prepay_manual ? '' : (r.prepay_pct ?? meta.prepay_percent) });
+    const sum = h('input', { type: 'number', min: 0, step: 'any', inputmode: 'decimal', value: r.prepay ?? '' });
+    let manual = !!r.prepay_manual;
+    pct.addEventListener('input', () => { manual = false; sum.value = pct.value === '' ? 0 : Math.round(r.total * Number(pct.value) / 100 * 100) / 100; });
+    sum.addEventListener('input', () => { manual = true; pct.value = ''; });
+    return {
+      el: h('div', {}, h('div', { class: 'row two' }, field('Предоплата, %', pct), field('Предоплата, сомони', sum)),
+        h('div', { class: 'hint' }, 'Впишите процент — сумма посчитается от накладной. Или сразу сумму. Пусто или 0 — без предоплаты.')),
+      read: () => (manual && sum.value !== '' ? { prepay: Number(sum.value) } : { prepay_pct: pct.value }),
+    };
+  }
+
   /* ---------- Карточка заявки (администратор, директор, бухгалтер — только просмотр) ---------- */
   async function openRepair(id, after) {
     const r = await api(`/repairs/${id}`);
@@ -356,18 +367,29 @@ export function initService(ui) {
       f.append(field('Мастер (обязательно)', s), meta.masters.length ? null : h('div', { class: 'warn-box' }, 'Мастеров нет: дайте сотруднику вход с ролью «Мастер» в его карточке.'));
       return () => ({ master_id: Number(s.value) });
     }, (d) => act('send_check', d), 'Отправить'), 'primary'));
-    if (office && r.status === 'review') {
-      actions.push(btn('Клиент согласен', () => ask('Клиент согласен на ремонт', (f) => {
-        const p = h('input', { type: 'number', min: 0, step: 'any', value: Math.round(r.total * meta.prepay_percent / 100) });
+    if (office && r.status === 'review' && !r.wait_prepay) {
+      actions.push(btn('Договорились', () => ask('Клиент согласен на ремонт', (f) => {
+        const pe = prepayInputs(r);
         const s = masterSel(r.master_id);
-        f.append(h('p', {}, 'Сумма ремонта: ', h('b', {}, money(r.total))), field('Предоплата (0, если без предоплаты)', p),
-          field('Ответственный за ремонт мастер', s), h('div', { class: 'hint' }, 'По умолчанию — мастер, который делал диагностику.'),
-          r.contract ? null : h('div', { class: 'warn-box' }, 'Договор ещё не подписан. Предоплату нельзя принять, а машину отправить в ремонт без подписанного договора. ',
+        const mode = h('select', {}, h('option', { value: 'wait' }, 'Ждать предоплату в кассе'), h('option', { value: 'repair' }, 'Сразу в ремонт, без предоплаты'));
+        const reason = h('textarea', { rows: 2, placeholder: 'Почему в ремонт без предоплаты (запишется в историю)' });
+        const rf = field('Причина (обязательно)', reason);
+        const sync = () => { rf.hidden = mode.value !== 'repair'; reason.required = mode.value === 'repair'; };
+        mode.addEventListener('change', sync); sync();
+        f.append(h('p', {}, 'Сумма по накладной: ', h('b', {}, money(r.total))), pe.el,
+          field('Что дальше', mode), rf,
+          field('Ответственный за ремонт мастер', s), h('div', { class: 'hint' }, 'По умолчанию — мастер, который делал диагностику. Если предоплата 0 — машина сразу уходит в ремонт.'),
+          r.contract ? null : h('div', { class: 'warn-box' }, 'Договор ещё не подписан. Без подписанного договора дальше нельзя. ',
             h('button', { type: 'button', class: 'link', onclick: signFirst }, 'Подписать договор')));
-        return () => ({ prepay: Number(p.value) || 0, master_id: Number(s.value) });
+        return () => ({ ...pe.read(), mode: mode.value, reason: reason.value, master_id: Number(s.value) });
       }, (d) => act('agree', d), 'Дальше'), 'primary'));
     }
-    if (office && ['prepay', 'extra_pay', 'final_pay', 'review'].includes(r.status) && !r.contract) actions.push(btn('Подписать договор', signFirst, 'primary'));
+    if (director && r.status === 'review' && r.wait_prepay) actions.push(btn('В ремонт без предоплаты', () => ask('В ремонт без предоплаты', (f) => {
+      const reason = h('textarea', { rows: 2, required: true, placeholder: 'Почему не ждём предоплату' });
+      f.append(field('Причина (обязательно)', reason));
+      return () => ({ mode: 'repair', reason: reason.value });
+    }, (d) => act('agree', d), 'В ремонт')));
+    if (office && ['review', 'repair', 'parts', 'done'].includes(r.status) && !r.contract) actions.push(btn('Подписать договор', signFirst, 'primary'));
     if (office && r.status === 'parts' && r.parts_mode !== 'client') {
       actions.push(btn('Запчасть покупает сервис', () => ask('Запчасть покупает сервис', (f) => {
         const pend = r.items.filter((i) => i.stage === 'parts_pending');
@@ -382,15 +404,24 @@ export function initService(ui) {
       actions.push(btn('Без запчасти, продолжить ремонт', () => confirmDialog('Клиент не берёт запчасть. Убрать её из накладной и вернуть машину мастеру?', async () => { await act('decline_parts'); reload(); }, 'Да, продолжить', { danger: false })));
     }
     if (office && r.status === 'parts' && r.parts_mode === 'client') actions.push(btn('Запчасть получена', () => confirmDialog('Клиент привёз запчасть? Машина вернётся мастеру в ремонт.', async () => { await act('parts_received'); reload(); }, 'Да, получена', { danger: false }), 'primary'));
-    if (office && r.status === 'done') actions.push(btn('Клиенту сообщили: на оплату остатка', async (ev) => { ev.target.disabled = true; try { await act('to_payment'); reload(); } catch (e) { toast(e.message); ev.target.disabled = false; } }, 'primary'));
-    if (office && r.status === 'closed') actions.push(btn('Выдать машину клиенту', () => confirmDialog(`Выдать ${r.car.title} клиенту ${r.client.full_name}?`, async () => {
-      await act('issue'); after?.();
+    const issued = async (d = {}) => {
+      await act('issue', d); after?.();
       const fresh = await api(`/repairs/${id}`);
       showDoc(`Акт №${id}`, actHtml(fresh, await companyOf()), `EcoCars-akt-${id}.pdf`, () => openRepair(id, after));
       toast('Машина выдана. Распечатайте акт кнопкой «Печать»');
-    }, 'Выдать', { danger: false }), 'primary'));
+    };
+    // выдача: всё оплачено — администратор; есть долг — только руководитель и с причиной
+    if (office && r.status === 'done' && r.balance <= 0) actions.push(btn('Выдать машину клиенту', () => confirmDialog(`Выдать ${r.car.title} клиенту ${r.client.full_name}?`, () => issued(), 'Выдать', { danger: false }), 'primary'));
+    if (office && r.status === 'done' && r.balance > 0) actions.push(director
+      ? btn(`Выдать с долгом ${money(r.balance)}`, () => openForm('Выдать машину с долгом', (f) => {
+        const reason = h('textarea', { rows: 2, required: true, placeholder: 'Почему выдаём без полной оплаты (запишется в историю)' });
+        f.append(h('div', { class: 'warn-box' }, `Клиент не доплатил ${money(r.balance)}. Долг останется в заявке и в «К оплате».`), field('Причина (обязательно)', reason));
+        return () => ({ reason: reason.value });
+      }, (d) => issued(d), 'Выдать с долгом', () => openRepair(id, after)), 'danger')
+      : btn('Выдать машину', () => toast(`Клиент не доплатил ${money(r.balance)}. Примите оплату. Выдать с долгом может только руководитель`)));
     if (office && r.status === 'refused' && !r.log.some((l) => l.note === 'Машина выдана клиенту')) actions.push(btn('Машину забрали', async (ev) => { ev.target.disabled = true; await act('issue'); reload(); }));
     if (canPay() && r.due > 0) actions.push(btn(`Принять оплату ${money(r.due)}`, () => (r.contract ? payDialog(r, reload) : toast('Сначала подпишите договор')), 'primary'));
+    else if (canPay() && r.balance > 0 && r.contract && r.status !== 'refused') actions.push(btn('Принять оплату', () => payDialog({ ...r, due: r.balance }, reload)));
     if (office && r.refusable) actions.push(btn('Клиент отказался', () => refuseDialog(r, reload), 'danger'));
     if (director) actions.push(btn('Сменить статус вручную', () => ask('Сменить статус вручную', (f) => {
       const st = h('select', {}, meta.statuses.filter((x) => x.key !== r.status).map((x) => h('option', { value: x.key }, x.label)));
@@ -420,12 +451,12 @@ export function initService(ui) {
       return () => ({ complaint: c.value, mileage: m.value, master_id: ms.value ? Number(ms.value) : null });
     }, (d) => api(`/repairs/${id}`, 'PUT', d), 'Сохранить');
 
-    const open = !['closed', 'issued', 'refused'].includes(r.status);
+    const open = !['issued', 'refused'].includes(r.status);
     const back = () => openRepair(id, after);
     const info = (pairs) => h('dl', { class: 'kv' }, pairs.filter(([, v]) => v !== '' && v != null).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
     const edit = (onclick, text = 'Изменить') => (office ? h('button', { type: 'button', class: 'link edit', onclick }, text) : null);
     const batches = [...new Set(r.items.filter((i) => i.batch).map((i) => i.batch))];
-    const docsCount = 2 + batches.length + (['closed', 'issued'].includes(r.status) ? 1 : 0);
+    const docsCount = 2 + batches.length + (r.status === 'issued' ? 1 : 0);
     const commentText = h('textarea', { rows: 2, placeholder: 'Комментарий для мастера и администратора' });
     const sendComment = h('button', { type: 'button', onclick: async () => {
       if (!commentText.value.trim()) return;
@@ -434,7 +465,9 @@ export function initService(ui) {
     } }, 'Добавить');
     const works = r.items.filter((i) => i.kind !== 'part');
     const parts = r.items.filter((i) => i.kind === 'part');
-    const canEditItems = office && open && r.status !== 'final_pay' && r.status !== 'new';
+    const canEditItems = office && open && r.status !== 'new';
+    const canEditPrepay = (office || canPay()) && ['check', 'review'].includes(r.status) && !r.wait_prepay;
+    const editPrepay = () => ask('Предоплата', (f) => { const pe = prepayInputs(r); f.append(h('p', {}, 'Сумма по накладной: ', h('b', {}, money(r.total))), pe.el); return pe.read; }, (d) => act('set_prepay', d), 'Сохранить');
     const itemsBlock = (title, list, empty) => h('section', { class: 'rsec' },
       h('div', { class: 'rsec-head' }, h('h3', {}, title, list.length ? h('span', { class: 'cnt' }, list.length) : null), h('span', { class: 'spacer' }),
         list.length ? h('b', { class: 'num' }, money(list.reduce((t, i) => t + i.sum, 0))) : null),
@@ -448,9 +481,9 @@ export function initService(ui) {
         h('div', { class: 'r-title' }, h('h2', {}, `№${r.id}`), badge(r.status), h('span', { class: `muted${late(r) ? ' late' : ''}` }, ago(r.status_at))),
         h('div', { class: 'r-head-btns' },
           h('button', { type: 'button', class: 'docs-btn', onclick: () => docsDialog(r, back), title: 'Документы' }, docIcon(), h('span', { class: 'hide-sm' }, ' Документы'), h('b', { class: 'docs-n' }, docsCount)),
-          office ? h('button', { type: 'button', onclick: () => smsDialog(r, { new: 'accepted', check: 'accepted', review: 'price', parts: 'parts', done: 'ready', final_pay: 'ready' }[r.status]) }, 'SMS') : null,
+          office ? h('button', { type: 'button', onclick: () => smsDialog(r, { new: 'accepted', check: 'accepted', review: 'price', parts: 'parts', repair: r.due ? 'parts' : undefined, done: 'ready' }[r.status]) }, 'SMS') : null,
           h('button', { type: 'button', class: 'link close-x', onclick: () => dialog.close(), 'aria-label': 'Закрыть' }, '✕'))),
-      h('div', { class: `next ${r.needs_action ? 'mine' : ''}` }, h('div', { class: 'next-text' }, NEXT[r.status]), r.status === 'parts' && r.parts_mode === 'client' ? h('div', {}, 'Клиент везёт запчасть сам.') : null,
+      h('div', { class: `next ${r.needs_action ? 'mine' : ''}` }, h('div', { class: 'next-text' }, NEXT[r.status === 'review' && r.wait_prepay ? 'wait' : r.status]), r.status === 'parts' && r.parts_mode === 'client' ? h('div', {}, 'Клиент везёт запчасть сам.') : null,
         r.refusal_reason ? h('div', {}, h('b', {}, 'Причина: '), r.refusal_reason) : null,
         r.kept_amount ? h('div', {}, `Оставлено за диагностику: ${money(r.kept_amount)}`) : null,
         actions.length ? h('div', { class: 'next-actions' }, actions) : null),
@@ -480,8 +513,12 @@ export function initService(ui) {
       h('section', { class: 'rsec cost' },
         h('div', { class: 'rsec-head' }, h('h3', {}, 'Стоимость')),
         h('dl', { class: 'sum-list' },
-          [['Итого по заявке', money(r.total), 'strong'], r.pending_total ? ['Ждёт согласия клиента', `+ ${money(r.pending_total)}`] : null, ['Оплачено', money(r.paid)],
-            ['Осталось', money(Math.max(0, r.balance))], r.due ? ['К оплате сейчас', money(r.due), 'due'] : null,
+          [['Итого по накладной', money(r.total), 'strong'], r.pending_total ? ['Ждёт согласия клиента', `+ ${money(r.pending_total)}`] : null,
+            ['Предоплата', h('span', {}, r.prepay_manual ? money(r.prepay) : `${fmt(r.prepay_pct)}% = ${money(r.prepay)}`,
+              canEditPrepay ? h('button', { type: 'button', class: 'link edit', onclick: editPrepay }, ' Изменить') : null,
+              r.wait_prepay ? h('span', { class: 'muted' }, ' · ждём в кассе') : null)],
+            ['Внесено', money(r.paid)],
+            ['Остаток', money(Math.max(0, r.balance))], r.due ? [{ prepay: 'К оплате: предоплата', extra_pay: 'К оплате: доплата за запчасти', final_pay: 'К оплате: остаток' }[r.pay_kind] ?? 'К оплате сейчас', money(r.due), 'due'] : null,
             ['Договор', r.contract ? `подписан ${when(r.contract.signed_at)}` : 'не подписан', r.contract ? '' : 'warn']].filter(Boolean)
             .map(([k, v, c]) => h('div', { class: c ?? '' }, h('dt', {}, k), h('dd', {}, v))))),
       // 7. Оплаты
@@ -498,7 +535,7 @@ export function initService(ui) {
       // 10. Документы
       h('section', { class: 'rsec' }, h('div', { class: 'rsec-head' }, h('h3', {}, 'Документы'), h('span', { class: 'spacer' }),
         h('button', { type: 'button', class: 'docs-btn', onclick: () => docsDialog(r, back) }, docIcon(), ` Открыть (${docsCount})`)),
-        h('div', { class: 'hint' }, ['Договор', 'накладная', ...batches.map((b) => `накладная на запчасти №${r.id}-${b}`), ['closed', 'issued'].includes(r.status) ? 'акт' : null].filter(Boolean).join(', '))));
+        h('div', { class: 'hint' }, ['Договор', 'накладная', ...batches.map((b) => `накладная на запчасти №${r.id}-${b}`), r.status === 'issued' ? 'акт' : null].filter(Boolean).join(', '))));
     if (!dialog.open) dialog.showModal();
   }
 
@@ -626,12 +663,12 @@ export function initService(ui) {
     const docs = [
       { name: 'Договор', state: c.signed ? `Подписан ${when(c.signed.signed_at)}` : 'Не подписан', ok: !!c.signed,
         open: () => showDoc(c.signed ? `Договор №${c.signed.number}` : 'Договор', contractHtml(c, c.signed), `EcoCars-dogovor-${r.id}.pdf`, again,
-          isOffice() && !['closed', 'issued', 'refused'].includes(r.status) ? [h('button', { type: 'button', class: c.signed ? '' : 'primary', onclick: () => contractDialog(r, () => openRepair(r.id), again) }, c.signed ? 'Подписать заново' : 'Подписать')] : []) },
+          isOffice() && !['issued', 'refused'].includes(r.status) ? [h('button', { type: 'button', class: c.signed ? '' : 'primary', onclick: () => contractDialog(r, () => openRepair(r.id), again) }, c.signed ? 'Подписать заново' : 'Подписать')] : []) },
       { name: 'Накладная', state: `${r.items.length} строк · ${money(r.total)}`, ok: r.items.length > 0,
         open: () => showDoc(`Накладная №${r.id}`, invoiceHtml(r, company), `EcoCars-nakladnaya-${r.id}.pdf`, again) },
       ...[...new Set(r.items.filter((i) => i.batch).map((i) => i.batch))].map((b) => ({ name: `Накладная на запчасти №${r.id}-${b}`, state: 'Запчасти покупает сервис', ok: true,
         open: () => showDoc(`Накладная на запчасти №${r.id}-${b}`, partsInvoiceHtml(r, company, b), `EcoCars-zapchasti-${r.id}-${b}.pdf`, again) })),
-      ...(['closed', 'issued'].includes(r.status) ? [{ name: 'Акт выполненных работ', state: 'Для выдачи машины', ok: true,
+      ...(['done', 'issued'].includes(r.status) ? [{ name: 'Акт выполненных работ', state: 'Для выдачи машины', ok: true,
         open: () => showDoc(`Акт №${r.id}`, actHtml(r, company), `EcoCars-akt-${r.id}.pdf`, again) }] : []),
     ];
     dialog.classList.add('wide', 'repair-dlg');
@@ -653,11 +690,14 @@ export function initService(ui) {
     openForm(`Оплата по заявке №${r.id}`, (f) => {
       const acc = h('select', {}, accounts.map((a) => h('option', { value: a.id }, a.name)));
       const amount = h('input', { type: 'number', min: 0, step: 'any', required: true, value: r.due });
-      f.append(h('div', { class: 'pay-sum' }, h('div', { class: 'muted' }, r.category || label(r.status)), h('div', { class: 'big' }, money(r.due))),
+      const cats = ['Предоплата за ремонт', 'Доплата за запчасти', 'Оплата за ремонт'];
+      const defCat = { prepay: cats[0], extra_pay: cats[1], final_pay: cats[2] }[r.pay_kind] ?? r.category ?? cats[2];
+      const cat = h('select', {}, cats.map((c) => h('option', { value: c, selected: c === defCat }, c)));
+      f.append(h('div', { class: 'pay-sum' }, h('div', { class: 'muted' }, defCat), h('div', { class: 'big' }, money(r.due))),
         h('p', {}, `${r.client_name ?? r.client?.full_name} · ${r.car.title}${r.car.plate ? ` · ${r.car.plate}` : ''}`),
-        h('div', { class: 'row two' }, field('Куда приняли деньги', acc), field('Сумма', amount)),
-        h('div', { class: 'hint' }, 'После оплаты заявка сама перейдёт дальше, и нужный сотрудник получит уведомление.'));
-      return () => ({ account_id: Number(acc.value), amount: Number(amount.value) });
+        h('div', { class: 'row two' }, field('Вид оплаты', cat), field('Куда приняли деньги', acc)), field('Сумма', amount),
+        h('div', { class: 'hint' }, 'Оплата появится в кассе (ПКО), в заявке и в истории клиента. Внесённая предоплата сама отправит машину мастеру в ремонт.'));
+      return () => ({ account_id: Number(acc.value), amount: Number(amount.value), category: cat.value });
     }, async (d) => {
       const out = await api(`/repairs/${r.id}/pay`, 'POST', d);
       toast(`Оплата принята. Заявка: ${out.status_label}`);
@@ -684,7 +724,7 @@ export function initService(ui) {
     if (!isOffice() && repairFilter === 'mine') repairFilter = 'active';
     const TABS = [
       ['mine', 'Нужно действие', isMine],
-      ['active', 'В сервисе', (r) => !['issued', 'refused', 'closed'].includes(r.status)],
+      ['active', 'В сервисе', (r) => !['issued', 'refused'].includes(r.status)],
       ['all', 'Все', () => true],
     ];
     const statusSel = h('select', { 'aria-label': 'Статус', onchange: () => { repairFilter = statusSel.value || 'all'; draw(); } },
@@ -783,7 +823,10 @@ export function initService(ui) {
       h('h3', {}, 'Машины'), h('div', { class: 'card' }, h('table', {}, h('tbody', {}, c.cars.map((x) => h('tr', {},
         h('td', {}, x.title, ' ', plate(x)), h('td', {}, x.vin || h('span', { class: 'muted' }, 'VIN не указан')), h('td', { class: 'actions' }, h('button', { class: 'link', onclick: () => carForm(c.id, x, again) }, 'Изменить'))))))),
       h('h3', {}, 'Заявки'), c.repairs.length ? h('div', { class: 'card' }, h('table', {}, h('tbody', {}, c.repairs.map((r) => h('tr', { class: 'clickable', onclick: () => openRepair(r.id, after) },
-        h('td', {}, `№${r.id}`), h('td', {}, fmtDate(r.created_at.slice(0, 10))), h('td', {}, r.car.title), h('td', {}, badge(r.status)), h('td', { class: 'num' }, money(r.total))))))) : h('p', { class: 'muted' }, 'Заявок нет'));
+        h('td', {}, `№${r.id}`), h('td', {}, fmtDate(r.created_at.slice(0, 10))), h('td', {}, r.car.title), h('td', {}, badge(r.status)), h('td', { class: 'num' }, money(r.total)),
+        h('td', { class: 'num' }, r.balance > 0.005 && r.status !== 'refused' ? h('span', { class: 'late' }, `долг ${money(r.balance)}`) : r.total ? h('span', { class: 'muted' }, 'оплачено') : '')))))) : h('p', { class: 'muted' }, 'Заявок нет'),
+      h('h3', {}, 'Оплаты'), c.payments?.length ? h('ul', { class: 'log' }, c.payments.map((p) => h('li', {}, `${fmtDate(p.entry_date)} · ${p.number} · заявка №${p.repair_id} · ${p.category} · `,
+        h('b', { class: p.kind === 'expense' ? 'late' : '' }, `${p.kind === 'expense' ? '−' : ''}${money(p.amount_tjs)}`)))) : h('p', { class: 'muted' }, 'Оплат пока не было'));
     if (!dialog.open) dialog.showModal();
   }
   async function renderClients() {
@@ -825,7 +868,7 @@ export function initService(ui) {
     const todo = list.filter((r) => ['check', 'repair'].includes(r.status) || (r.status === 'parts' && r.parts_mode === 'client')).sort((a, b) => a.status_at.localeCompare(b.status_at));
     const waiting = list.filter((r) => !todo.includes(r));
     const all = me.role === 'director';
-    const WAIT = { review: 'Запрос: администратор звонит клиенту', prepay: 'Ждём предоплату', parts: 'Ждём ответ клиента по запчасти', extra_pay: 'Ждём доплату за запчасть', done: 'Сдана, ждём клиента', final_pay: 'Сдана, клиент оплачивает', closed: 'Сдана' };
+    const WAIT = { review: 'Запрос: администратор звонит клиенту', parts: 'Ждём ответ клиента по запчасти', done: 'Сдана, ждём клиента' };
     const card = (r) => h('div', { class: `m-card s-${r.status}` },
       h('div', { class: 'm-top' }, h('div', { class: 'm-car' }, r.car.title), plate(r.car)),
       all ? h('div', {}, h('b', {}, `№${r.id} · ${r.master_name || 'мастер не назначен'}`), ' ', badge(r.status)) : null,
@@ -939,8 +982,10 @@ export function initService(ui) {
   async function renderDashboard() {
     const [list, accounts] = await Promise.all([api('/repairs'), api('/accounts')]);
     const month = today().slice(0, 7);
-    const live = list.filter((r) => !['issued', 'refused', 'closed'].includes(r.status));
-    const closedM = list.filter((r) => r.closed_at?.slice(0, 7) === month && ['closed', 'issued'].includes(r.status));
+    const live = list.filter((r) => !['issued', 'refused'].includes(r.status));
+    const issuedM = list.filter((r) => r.closed_at?.slice(0, 7) === month && r.status === 'issued');
+    // выручка — по деньгам в кассе (как в ОПиУ)
+    const pnl = await api(`/reports?from=${month}-01&to=${today()}`).then((x) => x.pnl).catch(() => null);
     const refusedM = list.filter((r) => r.closed_at?.slice(0, 7) === month && r.status === 'refused');
     const dueNow = list.reduce((t, r) => t + r.due, 0);
     const cashNow = accounts.reduce((t, a) => t + (a.value ?? a.balance_tjs ?? 0), 0);
@@ -952,7 +997,7 @@ export function initService(ui) {
       h('div', { class: 'tiles' },
         tile('В сервисе', live.length, `${list.filter((r) => r.needs_action).length} ждут администратора`, '#/repairs'),
         tile('Ждут оплаты', money(dueNow), `${list.filter((r) => r.due > 0).length} клиентов`, '#/topay'),
-        tile('Выручка за месяц', money(closedM.reduce((t, r) => t + r.total, 0)), `${closedM.length} машин`, '#/pnl'),
+        pnl ? tile('Выручка за месяц', money(pnl.revenue), `выдано ${issuedM.length} машин`, '#/pnl') : null,
         tile('Отказы за месяц', refusedM.length, null, '#/repairs'),
         tile('На счетах', money(cashNow), null, '#/accounts')),
       h('div', { class: 'dash-cols' },
@@ -968,10 +1013,10 @@ export function initService(ui) {
     const month = today().slice(0, 7);
     const rows = meta.masters.map((m) => {
       const mine = list.filter((r) => r.master_id === m.id);
-      const doneM = mine.filter((r) => ['closed', 'issued'].includes(r.status) && r.closed_at?.slice(0, 7) === month);
-      return { m, now: mine.filter((r) => !['closed', 'issued', 'refused'].includes(r.status)).length, done: doneM.length, sum: doneM.reduce((t, r) => t + r.total, 0) };
+      const doneM = mine.filter((r) => ['done', 'issued'].includes(r.status) && r.closed_at?.slice(0, 7) === month);
+      return { m, now: mine.filter((r) => !['done', 'issued', 'refused'].includes(r.status)).length, done: doneM.length, sum: doneM.reduce((t, r) => t + r.total, 0) };
     });
-    view.replaceChildren(h('h1', {}, 'Работа мастеров'), h('p', { class: 'sub-title' }, '«Сейчас в работе» — все незакрытые заявки мастера. «Сделано» — завершённые за месяц.'),
+    view.replaceChildren(h('h1', {}, 'Работа мастеров'), h('p', { class: 'sub-title' }, '«Сейчас в работе» — незаконченные заявки мастера. «Сделано» — выданные клиентам за месяц.'),
       h('div', { class: 'card' }, rows.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Мастер'), h('th', { class: 'num' }, 'Сейчас в работе'), h('th', { class: 'num' }, 'Сделано за месяц'), h('th', { class: 'num' }, 'На сумму'))),
         h('tbody', {}, rows.map((x) => h('tr', {}, h('td', {}, h('b', {}, x.m.full_name)), h('td', { class: 'num' }, x.now), h('td', { class: 'num' }, x.done), h('td', { class: 'num' }, money(x.sum))))))
         : h('div', { class: 'empty' }, 'Мастеров пока нет. Добавьте сотрудника с должностью «Мастер» и создайте ему логин.')));

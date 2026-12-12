@@ -35,27 +35,28 @@ export const CASH_CATEGORIES = {
 };
 
 // ---------- Автосервис ----------
-// Путь заявки: Новый → Диагностика (мастер) → Запрос (админ звонит клиенту) → Предоплата (касса) → Ремонт (мастер)
-// → [Ждём запчасти (админ) → Доплата (касса) → Ремонт] → Сделано (админ) → Оплата остатка (касса) → Завершено → Выдано.
-// Отказаться клиент может в любом статусе до «Завершено». Все названия статусов — только здесь.
+// Путь заявки: Новый → Диагностика (мастер) → Запрос (админ звонит клиенту, ставит предоплату) → Ремонт (мастер)
+// → [Ждём запчасти (админ) → Ремонт] → Готово (админ: остаток и выдача) → Выдано.
+// Оплата — не статус: предоплата, доплата и остаток видны в карточке, в истории клиента и в кассе.
+// Отказаться клиент может в любом статусе до «Выдано». Все названия статусов — только здесь.
 export const REPAIR_STATUSES = {
-  new: 'Новый', check: 'Диагностика', review: 'Запрос', prepay: 'Предоплата', repair: 'Ремонт',
-  parts: 'Ждём запчасти', extra_pay: 'Доплата', done: 'Сделано', final_pay: 'Оплата остатка',
-  closed: 'Завершено', issued: 'Выдано', refused: 'Отказался',
+  new: 'Новый', check: 'Диагностика', review: 'Запрос', repair: 'Ремонт',
+  parts: 'Ждём запчасти', done: 'Готово', issued: 'Выдано', refused: 'Отказался',
 };
+// Названия статусов из прошлых версий — только для истории заявки.
+export const OLD_STATUSES = { prepay: 'Предоплата', extra_pay: 'Доплата', final_pay: 'Оплата остатка', closed: 'Завершено' };
 // Кто сейчас должен действовать по заявке в этом статусе (ему и приходит уведомление).
 export const STATUS_OWNER = {
-  new: 'admin', check: 'master', review: 'admin', prepay: 'cashier', repair: 'master', parts: 'admin',
-  extra_pay: 'cashier', done: 'admin', final_pay: 'cashier', closed: 'admin', issued: null, refused: null,
+  new: 'admin', check: 'master', review: 'admin', repair: 'master', parts: 'admin', done: 'admin', issued: null, refused: null,
 };
 // Заявка ждёт администратора (позвонить, принять оплату, выдать машину). Одна функция для бейджа, вкладки и дашборда.
-export const needsOffice = (status) => ['admin', 'cashier'].includes(STATUS_OWNER[status]);
+export const needsOffice = (status) => STATUS_OWNER[status] === 'admin';
 // В этих статусах у заявки обязательно есть мастер.
-export const MASTER_REQUIRED = ['check', 'repair', 'parts', 'extra_pay', 'done'];
-// До «Завершено» клиент может отказаться.
-export const REFUSABLE = ['new', 'check', 'review', 'prepay', 'repair', 'parts', 'extra_pay', 'done', 'final_pay'];
-export const FINAL_STATUSES = ['closed', 'issued', 'refused'];
-// Статусы оплаты в кассе и категория прихода для каждого.
+export const MASTER_REQUIRED = ['check', 'repair', 'parts', 'done'];
+// До «Выдано» клиент может отказаться.
+export const REFUSABLE = ['new', 'check', 'review', 'repair', 'parts', 'done'];
+export const FINAL_STATUSES = ['issued', 'refused'];
+// Виды оплаты по заявке и статья прихода в кассе для каждого.
 export const PAY_STATUSES = { prepay: 'Предоплата за ремонт', extra_pay: 'Доплата за запчасти', final_pay: 'Оплата за ремонт' };
 export const ROLES = { director: 'Директор', admin: 'Администратор', master: 'Мастер', accountant: 'Бухгалтер' };
 // Разделы CRM. Что видит сотрудник, задаёт его роль.
@@ -434,6 +435,9 @@ function migrateService(db) {
   add('cash_entries', 'annulled', 'INTEGER NOT NULL DEFAULT 0');
   add('employee_payments', 'paid_amount', 'REAL');
   add('employee_payments', 'pay_date', 'TEXT');
+  add('repairs', 'prepay_pct', 'REAL'); // процент предоплаты от суммы накладной; пусто — сумма вписана вручную
+  add('repairs', 'prepay_amount', 'REAL'); // предоплата, вписанная вручную суммой; пусто — считается по проценту
+  add('repairs', 'wait_prepay', 'INTEGER NOT NULL DEFAULT 0'); // договорились, ждём предоплату в кассе
   db.exec(`
     CREATE TABLE IF NOT EXISTS repair_comments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -470,6 +474,15 @@ function migrateService(db) {
   for (const r of db.prepare("SELECT id FROM repairs WHERE status = 'check' AND master_id IS NULL").all()) {
     db.prepare("UPDATE repairs SET status = 'new', status_at = ? WHERE id = ?").run(stamp, r.id);
     db.prepare("INSERT INTO repair_log (repair_id, from_status, to_status, user_name, note, at) VALUES (?, 'check', 'new', 'Система', 'Мастер не назначен: заявка возвращена в «Новый»', ?)").run(r.id, stamp);
+  }
+  // оплата больше не статус: «Предоплата» → «Запрос» (ждёт предоплату), «Доплата» → «Ремонт» (доплата к оплате),
+  // «Оплата остатка» и «Завершено» → «Готово». Дата выручки и себестоимости (closed_at) у «Завершено» сохраняется.
+  const moves = [['prepay', 'review', 'Ждёт предоплату'], ['extra_pay', 'repair', 'Доплата за запчасти — к оплате'], ['final_pay', 'done', 'Остаток — к оплате'], ['closed', 'done', 'Оплачено']];
+  for (const [from, to, note] of moves) {
+    for (const r of db.prepare('SELECT id FROM repairs WHERE status = ?').all(from)) {
+      db.prepare(`UPDATE repairs SET status = ?, wait_prepay = ?, prepay_amount = CASE WHEN ? THEN pay_target ELSE prepay_amount END WHERE id = ?`).run(to, from === 'prepay' ? 1 : 0, from === 'prepay' ? 1 : 0, r.id);
+      db.prepare('INSERT INTO repair_log (repair_id, from_status, to_status, user_name, note, at) VALUES (?, ?, ?, \'Система\', ?, ?)').run(r.id, from, to, `Статусы упрощены. ${note}`, stamp);
+    }
   }
 }
 
