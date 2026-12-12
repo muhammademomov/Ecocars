@@ -1379,7 +1379,7 @@ function mobilize(name) {
   }
 }
 
-const svc = initService({ h, api, toast, openForm, field, confirmDialog, money, fmt, fmtDate, today, view, dialog });
+const svc = initService({ h, api, toast, openForm, field, confirmDialog, money, fmt, fmtDate, today, view, dialog, wipeDialog });
 Object.assign(pages, svc.pages);
 let me = null;
 // Какой раздел нужен для каждой страницы. Главный админ видит всё, остальным — что он отметил (сервер проверяет сам).
@@ -1529,4 +1529,24 @@ async function drawDemo() {
   } else {
     box.replaceChildren(h('div', { class: 'hint' }, 'Сейчас в CRM демо-данные: можно смело нажимать.'), h('button', { onclick: () => confirmDialog('Удалить демо-данные и демо-сотрудников? Ваши собственные записи останутся.', async () => { await api('/demo', 'DELETE'); toast('Демо-данные удалены'); location.reload(); }) }, 'Удалить демо-данные'));
   }
+}
+
+function wipeDialog() {
+  const input = h('input', { placeholder: 'ОЧИСТИТЬ', autocomplete: 'off' });
+  const yes = h('button', { class: 'primary danger', disabled: true, onclick: async () => {
+    busy(yes, true);
+    try { await api('/wipe', 'POST', { confirm: input.value }); dialog.close(); toast('База очищена'); location.reload(); }
+    catch (e) { toast(e.message); } finally { busy(yes, false); }
+  } }, 'Очистить всё');
+  input.oninput = () => { yes.disabled = input.value.trim().toUpperCase() !== 'ОЧИСТИТЬ'; };
+  dialog.classList.remove('repair-dlg');
+  dialog.replaceChildren(
+    h('div', { class: 'dlg-head' }, h('h2', {}, 'Очистить всё')),
+    h('p', {}, 'Будут удалены навсегда: клиенты, машины, заявки, накладные, договоры, касса, переводы, сотрудники, основные средства и все пользователи, кроме вас. Восстановить нельзя.'),
+    h('p', { class: 'hint' }, 'Сначала скачайте копию базы — из неё можно будет посмотреть или восстановить данные.'),
+    h('a', { class: 'btn', style: 'text-decoration:none;margin-bottom:10px', href: '/api/backup', download: '' }, 'Скачать копию базы'),
+    h('label', {}, 'Введите слово ОЧИСТИТЬ', input),
+    h('div', { class: 'dialog-actions' }, h('button', { onclick: () => dialog.close() }, 'Отмена'), yes));
+  dialog.showModal();
+  input.focus();
 }

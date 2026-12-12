@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { demoState, loadDemo, clearDemo } from './demo.js';
+import { demoState, loadDemo, clearDemo, wipeAll } from './demo.js';
 import { serviceRoutes } from './service.js';
 import { currentUser, can } from './auth.js';
 import { openDb, PAYMENT_KINDS, VACATION_KINDS, CASH_METHODS, CASH_CATEGORIES, ASSET_CATEGORIES, CAT } from './db.js';
@@ -633,6 +633,20 @@ export function createApp(db) {
       return new Reply(201, loadDemo(db));
     })),
     R('DELETE', /^\/api\/demo$/, ['access'], () => tx(() => ({ removed: clearDemo(db) }))),
+    // Полная копия базы (все таблицы, кроме сессий и паролей) — для директора.
+    R('GET', /^\/api\/backup$/, ['access'], (_, __, ___, me) => {
+      if (me.role !== 'director') throw new HttpError(403, 'Копию базы может скачать только директор');
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('sessions', 'sqlite_sequence')").all().map((t) => t.name);
+      const data = { taken_at: new Date().toISOString(), tables: {} };
+      for (const t of tables) data.tables[t] = db.prepare(`SELECT * FROM ${t}`).all().map((r) => { const { password_hash, salt, ...rest } = r; return t === 'users' ? rest : r; });
+      return new Reply(200, JSON.stringify(data), { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="ecocars-backup-${todayStr()}.json"` });
+    }),
+    // Полная очистка базы: только директор и только со словом-подтверждением.
+    R('POST', /^\/api\/wipe$/, ['access'], (_, body, __, me) => {
+      if (me.role !== 'director') throw new HttpError(403, 'Очистить всё может только директор');
+      if (String(body?.confirm ?? '').trim().toUpperCase() !== 'ОЧИСТИТЬ') throw new HttpError(400, 'Для подтверждения введите слово ОЧИСТИТЬ');
+      return { removed: wipeAll(db, me.id) };
+    }),
 
     // Отчёты. Период по умолчанию: с начала текущего месяца по сегодня.
     R('GET', /^\/api\/reports$/, REP, (_, __, q) => {

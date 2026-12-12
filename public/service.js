@@ -746,7 +746,7 @@ export function initService(ui) {
         h('div', { class: 'rc-car' }, r.car.title, ' ', plate(r.car)),
         h('div', { class: 'rc-client' }, r.client_name, r.master_name ? h('span', { class: 'muted' }, ` · ${r.master_name}`) : null),
         r.total || r.due ? h('div', { class: 'rc-money' }, r.total ? h('span', {}, money(r.total)) : null, r.due ? h('span', { class: 'rc-due' }, `к оплате ${money(r.due)}`) : r.paid ? h('span', { class: 'muted' }, `оплачено ${money(r.paid)}`) : null) : null))) : null;
-      body.replaceChildren(cards, h('div', { class: `card${rows.length ? ' desk-only' : ''}` }, rows.length ? h('table', {},
+      body.replaceChildren(...[cards].filter(Boolean), h('div', { class: `card${rows.length ? ' desk-only' : ''}` }, rows.length ? h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, '№'), h('th', {}, 'Клиент'), h('th', {}, 'Машина'), h('th', {}, 'Мастер'), h('th', {}, 'Статус'), h('th', { class: 'num' }, 'Сумма'), h('th', { class: 'num' }, 'Оплачено'))),
         h('tbody', {}, rows.map((r) => h('tr', { class: `clickable${isMine(r) ? ' mine' : ''}`, onclick: () => openRepair(r.id, renderRepairs) },
           h('td', {}, h('b', {}, r.id), h('div', { class: 'muted' }, when(r.created_at))),
@@ -975,7 +975,10 @@ export function initService(ui) {
           field('Тело запроса для POST (необязательно)', el.sms_body),
           h('div', { class: 'hint' }, 'В адресе и теле {phone} заменяется номером (992...), {text} текстом. Логин и ключ шлюза впишите прямо в адрес. Шаблоны: {компания} {номер} {авто} {госномер} {сумма} {предоплата} {доплата} {остаток} {клиент}'),
           Object.entries(tpls).map(([k, x]) => field(SMS_NAMES[k] ?? k, x)))),
-      err, h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: save }, 'Сохранить настройки')));
+      err, h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: save }, 'Сохранить настройки')),
+      me.role === 'director' ? h('section', { class: 'panel danger-zone' }, h('h3', {}, 'Начать с чистого листа'),
+        h('div', { class: 'hint' }, 'Удалить всех клиентов, машины, заявки, кассу, переводы, сотрудников, основные средства и всех пользователей, кроме вас. Настройки компании, счета и курсы останутся.'),
+        h('div', { class: 'toolbar' }, h('a', { class: 'btn', style: 'text-decoration:none', href: '/api/backup', download: '' }, 'Скачать копию базы'), h('button', { class: 'danger', onclick: ui.wipeDialog }, 'Очистить всё'))) : null);
   }
 
   /* ---------- Дашборд директора и работа мастеров ---------- */

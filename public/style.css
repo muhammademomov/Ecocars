@@ -58,6 +58,8 @@ main { margin-left: var(--side); padding: 20px 24px 40px; min-width: 0; }
 .me .link { padding: 4px 0; margin-right: 12px; min-height: 0; }
 .demo { margin-top: 10px; font-size: 13px; }
 .demo button { width: 100%; }
+.danger-zone { margin-top: 24px; border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); }
+.danger-zone h3 { color: var(--danger); }
 /* свёрнутое меню: только иконки */
 body.nav-collapsed { --side: var(--side-min); }
 body.nav-collapsed .brand-text, body.nav-collapsed .nav-text, body.nav-collapsed .sidebar nav .group, body.nav-collapsed .demo, body.nav-collapsed .me { display: none; }

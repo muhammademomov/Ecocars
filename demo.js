@@ -170,3 +170,29 @@ export function clearDemo(db) {
   db.prepare("DELETE FROM app_meta WHERE key = 'demo_ids'").run();
   return n;
 }
+
+// «Очистить всё»: удаляет все рабочие данные (клиенты, заявки, касса, сотрудники, ОС…)
+// и всех пользователей, кроме того, кто нажал. Настройки, счета и курсы остаются.
+const WIPE = ['repair_comments', 'contracts', 'sms_log', 'repair_log', 'repair_items', 'repairs', 'cars', 'clients',
+  'cash_allocations', 'employee_payments', 'employee_vacations', 'employee_assets', 'cash_entries', 'transfers', 'employees',
+  'fixed_assets', 'stock_adjustments', 'material_revaluations', 'production_run_items', 'production_runs',
+  'orders', 'customers', 'product_materials', 'products', 'materials'];
+
+export function wipeAll(db, keepUserId) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
+  const removed = {};
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    db.exec('BEGIN');
+    try {
+      for (const t of WIPE.filter((x) => tables.has(x))) removed[t] = Number(db.prepare(`DELETE FROM ${t}`).run().changes);
+      removed.users = Number(db.prepare('DELETE FROM users WHERE id <> ?').run(keepUserId).changes);
+      db.prepare('DELETE FROM sessions WHERE user_id <> ?').run(keepUserId);
+      db.prepare('UPDATE users SET employee_id = NULL WHERE id = ?').run(keepUserId);
+      db.prepare("DELETE FROM app_meta WHERE key IN ('demo_ids', 'closed_until')").run();
+      if (tables.has('sqlite_sequence')) db.prepare(`DELETE FROM sqlite_sequence WHERE name IN (${[...WIPE, 'users'].map(() => '?').join(', ')})`).run(...WIPE, 'users');
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+  } finally { db.exec('PRAGMA foreign_keys = ON'); }
+  return Object.fromEntries(Object.entries(removed).filter(([, n]) => n > 0));
+}

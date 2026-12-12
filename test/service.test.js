@@ -498,3 +498,32 @@ test('миграция статусов: Предоплата → Запрос (
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('«Очистить всё»: только директор и со словом ОЧИСТИТЬ; остаётся директор, настройки и счета; нумерация с начала', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    await fund(call, t.cash, 1000);
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'repair');
+    assert.equal((await call('/api/demo', 'POST')).status, 201);
+    assert.equal((await t.admin('/api/wipe', 'POST', { confirm: 'ОЧИСТИТЬ' })).status, 403);
+    assert.equal((await call('/api/wipe', 'POST', { confirm: 'да' })).status, 400);
+    const backup = await call('/api/backup');
+    assert.equal(backup.status, 200);
+    assert.ok(backup.data.tables.repairs.length > 0 && !('password_hash' in backup.data.tables.users[0]));
+    const r = await call('/api/wipe', 'POST', { confirm: 'очистить' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.removed.repairs > 0 && r.data.removed.users === 4);
+    for (const p of ['/api/repairs', '/api/cash', '/api/employees', '/api/transfers']) assert.equal((await call(p)).data.length, 0, p);
+    assert.equal((await call('/api/users')).data.length, 1);
+    assert.ok((await call('/api/accounts')).data.length > 0);
+    assert.deepEqual((await call('/api/demo')).data, { empty: true, loaded: false, logins: '' });
+    const rep = await reports(call);
+    assert.equal(rep.balance.assets_total, 0);
+    assert.equal((await t.admin('/api/repairs')).status, 401);
+    const again = await newRepair(call);
+    assert.equal(again.data.id, 1);
+    assert.equal((await fund(call, t.cash, 50)).data.number, 'ПКО-0001');
+  } finally { await close(); }
+});
