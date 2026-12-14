@@ -173,7 +173,7 @@ export function clearDemo(db) {
 
 // «Очистить всё»: удаляет все рабочие данные (клиенты, заявки, касса, сотрудники, ОС…)
 // и всех пользователей, кроме того, кто нажал. Настройки, счета и курсы остаются.
-const WIPE = ['repair_comments', 'contracts', 'sms_log', 'repair_log', 'repair_items', 'repairs', 'cars', 'clients',
+const WIPE = ['client_contacts', 'repair_comments', 'contracts', 'sms_log', 'repair_log', 'repair_items', 'repairs', 'cars', 'clients',
   'cash_allocations', 'employee_payments', 'employee_vacations', 'employee_assets', 'cash_entries', 'transfers', 'employees',
   'fixed_assets', 'stock_adjustments', 'material_revaluations', 'production_run_items', 'production_runs',
   'orders', 'customers', 'product_materials', 'products', 'materials'];

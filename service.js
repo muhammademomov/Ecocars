@@ -201,7 +201,7 @@ export function serviceRoutes(c) {
     const car = db.prepare('SELECT brand, model, year, plate, vin FROM cars WHERE id = ?').get(r.car_id);
     const m = money(r);
     return { id: r.id, status: r.status, status_label: REPAIR_STATUSES[r.status], owner: STATUS_OWNER[r.status], status_at: r.status_at, created_at: r.created_at,
-      closed_at: r.closed_at, client_id: r.client_id, client_name: fullName(cl), phone: cl.phone, car: { ...car, title: carTitle(car) }, master_id: r.master_id,
+      closed_at: r.closed_at, client_id: r.client_id, car_id: r.car_id, client_name: fullName(cl), phone: cl.phone, car: { ...car, title: carTitle(car) }, master_id: r.master_id,
       master_name: masterName(r.master_id), complaint: r.complaint, total: m.total, paid: m.paid, due: m.due, balance: m.balance, pending_total: m.pending_total,
       prepay: m.prepay, wait_prepay: r.wait_prepay, pay_kind: m.pay_kind, ...flags(r) };
   };
@@ -591,7 +591,21 @@ export function serviceRoutes(c) {
       const payments = db.prepare(`SELECT e.id, e.repair_id, e.kind, e.number, e.entry_date, e.amount_tjs, e.category FROM cash_entries e JOIN repairs r ON r.id = e.repair_id
         WHERE r.client_id = ? AND e.annulled = 0 ORDER BY e.entry_date DESC, e.id DESC`).all(id);
       return { ...cl, payments, repairs: db.prepare('SELECT * FROM repairs WHERE client_id = ? ORDER BY id DESC').all(id).map(listView),
-        sms: db.prepare('SELECT * FROM sms_log WHERE client_id = ? ORDER BY id DESC').all(id) };
+        sms: db.prepare('SELECT * FROM sms_log WHERE client_id = ? ORDER BY id DESC').all(id),
+        contracts: db.prepare('SELECT c.repair_id, c.number, c.signed_at FROM contracts c JOIN repairs r ON r.id = c.repair_id WHERE r.client_id = ? ORDER BY c.signed_at DESC').all(id),
+        contacts: db.prepare('SELECT * FROM client_contacts WHERE client_id = ? ORDER BY id').all(id) };
+    }),
+    // дополнительные контакты клиента (родственник, друг, коллега)
+    R('POST', /^\/api\/clients\/(\d+)\/contacts$/, ['clients', 'repairs'], ([id], body) => {
+      getClient(id);
+      const phone = formatPhone(body.phone);
+      if (!/^\+992 \d{2} \d{3} \d{2} \d{2}$/.test(phone)) throw new HttpError(400, 'Телефон: +992 и 9 цифр');
+      const r = db.prepare('INSERT INTO client_contacts (client_id, phone, relation, note) VALUES (?, ?, ?, ?)').run(id, phone, text(body.relation, 60), text(body.note, 200));
+      return new Reply(201, { id: Number(r.lastInsertRowid) });
+    }),
+    R('DELETE', /^\/api\/client-contacts\/(\d+)$/, ['clients', 'repairs'], ([id]) => {
+      db.prepare('DELETE FROM client_contacts WHERE id = ?').run(id);
+      return new Reply(204, null);
     }),
     R('POST', /^\/api\/clients$/, ['clients', 'repairs'], (_, body) => tx(() => {
       const f = clientFields(body);
@@ -612,6 +626,7 @@ export function serviceRoutes(c) {
     R('DELETE', /^\/api\/clients\/(\d+)$/, ['clients', 'repairs'], ([id]) => tx(() => {
       if (db.prepare('SELECT 1 FROM repairs WHERE client_id = ?').get(id)) throw new HttpError(409, 'У клиента есть заявки, удалить нельзя');
       db.prepare('DELETE FROM cars WHERE client_id = ?').run(id);
+      db.prepare('DELETE FROM client_contacts WHERE client_id = ?').run(id);
       db.prepare('DELETE FROM clients WHERE id = ?').run(id);
       return new Reply(204, null);
     })),

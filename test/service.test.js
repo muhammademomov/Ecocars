@@ -527,3 +527,23 @@ test('«Очистить всё»: только директор и со сло�
     assert.equal((await fund(call, t.cash, 50)).data.number, 'ПКО-0001');
   } finally { await close(); }
 });
+
+test('страница клиента: доп. контакты, договоры и оплаты в карточке', async () => {
+  const { call, as, close } = await start();
+  try {
+    const t = await team(call, as);
+    const id = (await newRepair(t.admin)).data.id;
+    await driveTo(t, id, 'repair');
+    const clientId = (await call(`/api/repairs/${id}`)).data.client.id;
+    assert.equal((await t.admin(`/api/clients/${clientId}/contacts`, 'POST', { phone: '12', relation: 'Брат' })).status, 400);
+    const add = await t.admin(`/api/clients/${clientId}/contacts`, 'POST', { phone: '901112233', relation: 'Брат', note: 'если не отвечает' });
+    assert.equal(add.status, 201);
+    const c = (await t.admin(`/api/clients/${clientId}`)).data;
+    assert.deepEqual(c.contacts.map((x) => [x.phone, x.relation]), [['+992 90 111 22 33', 'Брат']]);
+    assert.equal(c.contracts.length, 1);
+    assert.ok(c.payments.length > 0 && c.repairs[0].car_id);
+    assert.equal((await t.master(`/api/clients/${clientId}/contacts`, 'POST', { phone: '901112233' })).status, 403);
+    assert.equal((await t.admin(`/api/client-contacts/${add.data.id}`, 'DELETE')).status, 204);
+    assert.equal((await t.admin(`/api/clients/${clientId}`)).data.contacts.length, 0);
+  } finally { await close(); }
+});

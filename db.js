@@ -439,6 +439,15 @@ function migrateService(db) {
   add('repairs', 'prepay_amount', 'REAL'); // предоплата, вписанная вручную суммой; пусто — считается по проценту
   add('repairs', 'wait_prepay', 'INTEGER NOT NULL DEFAULT 0'); // договорились, ждём предоплату в кассе
   db.exec(`
+    -- дополнительные телефоны клиента: родственники, друзья, кому звонить, если клиент не отвечает
+    CREATE TABLE IF NOT EXISTS client_contacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+      phone TEXT NOT NULL,
+      relation TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
     CREATE TABLE IF NOT EXISTS repair_comments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       repair_id INTEGER NOT NULL REFERENCES repairs(id) ON DELETE CASCADE,

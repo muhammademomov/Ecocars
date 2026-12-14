@@ -497,7 +497,7 @@ export function initService(ui) {
         // 2. Клиент
         h('section', { class: 'panel' },
           h('div', { class: 'p-head' }, h('h3', {}, 'Клиент'), edit(() => clientForm(r.client, back, back))),
-          h('div', { class: 'p-big' }, r.client.full_name),
+          h('div', { class: 'p-big' }, me.sections.includes('clients') ? h('a', { href: `#/clients/${r.client.id}`, class: 'xlink', onclick: () => dialog.close() }, r.client.full_name) : r.client.full_name),
           info([['Телефон', r.client.phone ? h('a', { href: `tel:${r.client.phone.replace(/\s/g, '')}`, class: 'xlink' }, r.client.phone) : ''], ['Дата рождения', r.client.birth_date ? fmtDate(r.client.birth_date) : ''],
             ['Паспорт', [r.client.passport, r.client.passport_issued].filter(Boolean).join(', ')], ['Адрес', r.client.address]])),
         // 3. Информация о заявке
@@ -785,7 +785,7 @@ export function initService(ui) {
         if (err.code !== 'duplicate') throw err;
         duplicateChoice(err, {
           onBack: () => clientForm(c, after, onCancel, data),
-          onPick: (m) => { dialog.close(); openClient(m.id, after); },
+          onPick: (m) => openClient(m.id),
           onForce: async () => { try { const out = await save({ force_new: true }); dialog.close(); toast('Сохранено'); after?.(out); } catch (e2) { toast(e2.message); } },
         });
       }
@@ -810,33 +810,156 @@ export function initService(ui) {
     toast('Сохранено'); after?.();
   }, 'Сохранить', onCancel);
 
-  async function openClient(id, after) {
-    const c = await api(`/clients/${id}`);
-    const again = () => { after?.(); openClient(id, after); };
-    dialog.classList.add('wide');
-    dialog.replaceChildren(h('div', { class: 'r-head' }, h('h2', {}, c.full_name), h('span', { class: 'spacer' }), h('button', { class: 'link', onclick: () => dialog.close() }, '✕')),
-      h('dl', { class: 'kv' }, [['Телефон', c.phone], ['Дата рождения', c.birth_date ? fmtDate(c.birth_date) : '—'], ['Паспорт', [c.passport, c.passport_issued].filter(Boolean).join(', ') || '—'],
-        ['Адрес', c.address || '—'], ['Заметка', c.note || '—']].flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
-      h('div', { class: 'r-tools' }, h('button', { onclick: () => clientForm(c, again) }, 'Изменить данные'),
-        h('button', { class: 'primary', onclick: () => newRepair((r) => openRepair(r.id, after), { client: c }) }, '+ Новая заявка'),
-        h('button', { onclick: () => carForm(c.id, null, again) }, '+ Машина')),
-      h('h3', {}, 'Машины'), h('div', { class: 'card' }, h('table', {}, h('tbody', {}, c.cars.map((x) => h('tr', {},
-        h('td', {}, x.title, ' ', plate(x)), h('td', {}, x.vin || h('span', { class: 'muted' }, 'VIN не указан')), h('td', { class: 'actions' }, h('button', { class: 'link', onclick: () => carForm(c.id, x, again) }, 'Изменить'))))))),
-      h('h3', {}, 'Заявки'), c.repairs.length ? h('div', { class: 'card' }, h('table', {}, h('tbody', {}, c.repairs.map((r) => h('tr', { class: 'clickable', onclick: () => openRepair(r.id, after) },
-        h('td', {}, `№${r.id}`), h('td', {}, fmtDate(r.created_at.slice(0, 10))), h('td', {}, r.car.title), h('td', {}, badge(r.status)), h('td', { class: 'num' }, money(r.total)),
-        h('td', { class: 'num' }, r.balance > 0.005 && r.status !== 'refused' ? h('span', { class: 'late' }, `долг ${money(r.balance)}`) : r.total ? h('span', { class: 'muted' }, 'оплачено') : '')))))) : h('p', { class: 'muted' }, 'Заявок нет'),
-      h('h3', {}, 'Оплаты'), c.payments?.length ? h('ul', { class: 'log' }, c.payments.map((p) => h('li', {}, `${fmtDate(p.entry_date)} · ${p.number} · заявка №${p.repair_id} · ${p.category} · `,
-        h('b', { class: p.kind === 'expense' ? 'late' : '' }, `${p.kind === 'expense' ? '−' : ''}${money(p.amount_tjs)}`)))) : h('p', { class: 'muted' }, 'Оплат пока не было'));
-    if (!dialog.open) dialog.showModal();
+  // Клиент открывается отдельной страницей #/clients/<id>: ссылку можно переслать, «Назад» в браузере работает.
+  function openClient(id) {
+    if (dialog.open) dialog.close();
+    location.hash = `#/clients/${id}`;
   }
-  async function renderClients() {
+  const initials = (c) => `${(c.last_name || '')[0] ?? ''}${(c.first_name || '')[0] ?? ''}`.toUpperCase();
+  const ageOf = (d) => {
+    if (!d) return null;
+    const b = new Date(`${d}T00:00:00`); const n = new Date();
+    let a = n.getFullYear() - b.getFullYear();
+    if (n.getMonth() < b.getMonth() || (n.getMonth() === b.getMonth() && n.getDate() < b.getDate())) a -= 1;
+    return a >= 0 && a < 130 ? a : null;
+  };
+  const years = (n) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? 'год' : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? 'года' : 'лет'}`;
+  const telLink = (p) => h('a', { href: `tel:${p.replace(/\s/g, '')}`, class: 'xlink' }, p);
+  const copyBtn = (v) => h('button', { type: 'button', class: 'icon-btn', title: 'Скопировать', 'aria-label': 'Скопировать', onclick: async () => { try { await navigator.clipboard.writeText(v); toast('Скопировано'); } catch { toast(v); } } }, '⧉');
+  const contactForm = (c, after) => openForm('Дополнительный контакт', (f) => {
+    const phone = phoneInput('', { required: true });
+    const rel = h('input', { list: 'rel-list', placeholder: 'Брат, жена, друг, коллега…' });
+    const note = h('input', { placeholder: 'Например: звонить, если клиент не отвечает' });
+    f.append(h('datalist', { id: 'rel-list' }, ['Жена', 'Муж', 'Брат', 'Сестра', 'Отец', 'Мать', 'Сын', 'Дочь', 'Друг', 'Коллега', 'Водитель'].map((x) => h('option', { value: x }))),
+      h('div', { class: 'row two' }, field('Телефон', phone), field('Кем приходится', rel)), field('Заметка', note));
+    return () => ({ phone: phone.value, relation: rel.value, note: note.value });
+  }, async (d) => { await api(`/clients/${c.id}/contacts`, 'POST', d); toast('Контакт добавлен'); after(); }, 'Добавить');
+
+  async function renderClientPage(id) {
+    const c = await api(`/clients/${id}`);
+    const again = () => renderClientPage(id);
+    const live = c.repairs.filter((r) => r.status !== 'refused');
+    const total = live.reduce((t, r) => t + (r.total || 0), 0);
+    const paid = c.payments.reduce((t, p) => t + (p.kind === 'expense' ? -p.amount_tjs : p.amount_tjs), 0);
+    const debt = live.reduce((t, r) => t + Math.max(0, r.balance || 0), 0);
+    const done = c.repairs.filter((r) => ['done', 'issued'].includes(r.status));
+    const avg = done.length ? done.reduce((t, r) => t + (r.total || 0), 0) / done.length : 0;
+    const active = c.repairs.filter((r) => !['issued', 'refused'].includes(r.status));
+    const last = c.repairs[0];
+    const age = ageOf(c.birth_date);
+    const tags = [
+      debt > 0.005 ? h('span', { class: 'tag bad' }, `Долг ${money(debt)}`) : null,
+      active.length ? h('span', { class: 'tag info' }, `В сервисе: ${active.length}`) : null,
+      c.repairs.length >= 3 ? h('span', { class: 'tag good' }, 'Постоянный клиент') : c.repairs.length <= 1 ? h('span', { class: 'tag' }, 'Новый клиент') : null,
+    ];
+    const cell = (k, v) => h('div', { class: 'cp-cell' }, h('div', { class: 'cp-k' }, k), h('div', { class: 'cp-v' }, v || h('span', { class: 'muted' }, '—')));
+
+    // 1. Карточка клиента
+    const profile = h('section', { class: 'panel cp-profile' },
+      h('div', { class: 'cp-top' },
+        h('div', { class: 'cp-avatar' }, initials(c)),
+        h('div', { class: 'cp-who' },
+          h('div', { class: 'cp-name' }, c.full_name, h('button', { type: 'button', class: 'icon-btn', title: 'Изменить данные', 'aria-label': 'Изменить данные', onclick: () => clientForm(c, again) }, '✎')),
+          h('div', { class: 'muted' }, age != null ? `Возраст: ${years(age)}` : 'Возраст не указан'),
+          h('div', { class: 'cp-phone' }, c.phone ? [telLink(c.phone), copyBtn(c.phone)] : h('span', { class: 'muted' }, 'нет телефона')),
+          h('div', { class: 'cp-tags' }, tags))),
+      h('div', { class: 'cp-grid' },
+        cell('Дата рождения', c.birth_date ? fmtDate(c.birth_date) : ''), cell('Паспорт', c.passport), cell('Кем и когда выдан', c.passport_issued),
+        cell('Адрес', c.address), cell('Клиент с', fmtDate(c.created_at.slice(0, 10))), cell('Последний визит', last ? fmtDate(last.created_at.slice(0, 10)) : ''),
+        c.note ? h('div', { class: 'cp-cell wide' }, h('div', { class: 'cp-k' }, 'Заметка'), h('div', { class: 'cp-v' }, c.note)) : null));
+
+    // 2. Финансы клиента
+    const stat = (k, v, cls = '') => h('div', { class: 'cp-stat' }, h('div', { class: 'cp-k' }, k), h('div', { class: `cp-num ${cls}` }, v));
+    const finance = h('section', { class: 'panel cp-finance' },
+      h('div', { class: 'p-head' }, h('h3', {}, 'Финансы'), debt > 0.005 ? h('span', { class: 'tag bad' }, 'Есть долг') : c.repairs.length ? h('span', { class: 'tag good' }, 'Без долга') : null),
+      h('div', { class: 'cp-stats' },
+        stat('Всего по накладным', money(total)), stat('Оплачено', money(paid), 'pos'), stat('Долг', money(debt), debt > 0.005 ? 'neg' : ''),
+        stat('Средний чек', done.length ? money(avg) : '—'), stat('Заявок', String(c.repairs.length)), stat('Машин', String(c.cars.length))),
+      h('div', { class: 'cp-actions' },
+        h('button', { class: 'primary', onclick: () => newRepair((r) => openRepair(r.id, again), { client: c }) }, '+ Новая заявка'),
+        h('button', { onclick: () => carForm(c.id, null, again) }, '+ Машина')));
+
+    // 3. Вкладки: заявки, машины, оплаты, SMS
+    const tabBody = h('div', { class: 'cp-tab-body' });
+    const repairsTab = () => {
+      const groups = [['all', 'Все', () => true], ['live', 'В сервисе', (r) => !['issued', 'refused'].includes(r.status)], ['issued', 'Выдано', (r) => r.status === 'issued'], ['refused', 'Отказ', (r) => r.status === 'refused']];
+      let cur = 'all';
+      const box = h('div');
+      const pills = h('div', { class: 'pills' });
+      const draw = () => {
+        const fn = groups.find((g) => g[0] === cur)[2];
+        const rows = c.repairs.filter(fn);
+        pills.replaceChildren(...groups.map(([k, t, f]) => h('button', { type: 'button', class: `pill${k === cur ? ' on' : ''}`, onclick: () => { cur = k; draw(); } }, `${t} ${c.repairs.filter(f).length}`)));
+        box.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, h('th', {}, '№'), h('th', {}, 'Дата'), h('th', {}, 'Машина'), h('th', {}, 'Мастер'), h('th', {}, 'Статус'), h('th', { class: 'num' }, 'Сумма'), h('th', { class: 'num' }, 'Оплата'))),
+          h('tbody', {}, rows.map((r) => h('tr', { class: 'clickable', onclick: () => openRepair(r.id, again) },
+            h('td', {}, h('b', {}, `№${r.id}`)), h('td', {}, fmtDate(r.created_at.slice(0, 10))), h('td', {}, r.car.title, ' ', plate(r.car)), h('td', {}, r.master_name || h('span', { class: 'muted' }, '—')),
+            h('td', {}, badge(r.status)), h('td', { class: 'num' }, money(r.total)),
+            h('td', { class: 'num' }, r.balance > 0.005 && r.status !== 'refused' ? h('span', { class: 'tag bad' }, `долг ${money(r.balance)}`) : r.total ? h('span', { class: 'tag good' }, 'оплачено') : '')))))) : h('div', { class: 'empty' }, 'Заявок нет'));
+      };
+      draw();
+      return [pills, box];
+    };
+    const carsTab = () => c.cars.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Машина'), h('th', {}, 'Госномер'), h('th', {}, 'VIN'), h('th', {}, 'Техпаспорт'), h('th', {}, 'Цвет'), h('th', { class: 'num' }, 'Заявок'), h('th', {}, ''))),
+      h('tbody', {}, c.cars.map((x) => h('tr', {}, h('td', {}, h('b', {}, x.title)), h('td', {}, plate(x)), h('td', {}, x.vin || h('span', { class: 'muted' }, 'не указан')), h('td', {}, x.tech_passport || '—'), h('td', {}, x.color || '—'),
+        h('td', { class: 'num' }, String(c.repairs.filter((r) => r.car_id === x.id).length)),
+        h('td', { class: 'actions' }, h('button', { class: 'link', onclick: () => carForm(c.id, x, again) }, 'Изменить'))))))) : h('div', { class: 'empty' }, 'Машин нет');
+    const payTab = () => c.payments.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Дата'), h('th', {}, 'Документ'), h('th', {}, 'Заявка'), h('th', {}, 'Вид оплаты'), h('th', { class: 'num' }, 'Сумма'))),
+      h('tbody', {}, c.payments.map((p) => h('tr', { class: 'clickable', onclick: () => openRepair(p.repair_id, again) }, h('td', {}, fmtDate(p.entry_date)), h('td', {}, p.number), h('td', {}, `№${p.repair_id}`),
+        h('td', {}, p.category), h('td', { class: 'num' }, h('b', { class: p.kind === 'expense' ? 'neg' : 'pos' }, `${p.kind === 'expense' ? '−' : ''}${money(p.amount_tjs)}`))))))) : h('div', { class: 'empty' }, 'Оплат пока не было');
+    const smsTab = () => c.sms.length ? h('ul', { class: 'log' }, c.sms.map((m) => h('li', {}, h('span', { class: 'muted' }, `${when(m.created_at ?? m.at ?? '')} · `), m.text ?? m.body ?? ''))) : h('div', { class: 'empty' }, 'SMS не отправлялись');
+    const TABS = [['repairs', `Заявки ${c.repairs.length}`, repairsTab], ['cars', `Машины ${c.cars.length}`, carsTab], ['pays', `Оплаты ${c.payments.length}`, payTab], ['sms', `SMS ${c.sms.length}`, smsTab]];
+    const tabBar = h('div', { class: 'cp-tabs', role: 'tablist' });
+    const showTab = (k) => {
+      tabBar.replaceChildren(...TABS.map(([key, t]) => h('button', { type: 'button', role: 'tab', class: key === k ? 'on' : '', 'aria-selected': key === k ? 'true' : 'false', onclick: () => showTab(key) }, t)));
+      tabBody.replaceChildren(...[TABS.find((t) => t[0] === k)[2]()].flat());
+    };
+    showTab('repairs');
+    const tabs = h('section', { class: 'panel cp-tabs-panel' }, tabBar, tabBody);
+
+    // 4. Документы: паспорт, техпаспорта, договоры по заявкам
+    const docRow = (name, state, ok, onclick, date = '') => h('tr', onclick ? { class: 'clickable', onclick } : {},
+      h('td', {}, onclick ? h('span', { class: 'xlink' }, name) : name), h('td', {}, h('span', { class: `tag ${ok ? 'good' : 'warn'}` }, state)), h('td', { class: 'muted' }, date));
+    const docs = h('section', { class: 'panel' },
+      h('div', { class: 'p-head' }, h('h3', {}, 'Документы'), h('button', { class: 'small', onclick: () => clientForm(c, again) }, 'Изменить паспорт')),
+      h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Документ'), h('th', {}, 'Статус'), h('th', {}, 'Дата'))),
+        h('tbody', {},
+          docRow('Паспорт клиента', c.passport ? 'Заполнен' : 'Не заполнен', !!c.passport, null, c.passport_issued),
+          c.cars.map((x) => docRow(`Техпаспорт: ${x.title}`, x.tech_passport ? 'Заполнен' : 'Не заполнен', !!x.tech_passport, () => carForm(c.id, x, again), x.tech_passport)),
+          c.repairs.filter((r) => r.status !== 'refused' || c.contracts.some((k) => k.repair_id === r.id)).map((r) => {
+            const k = c.contracts.find((x) => x.repair_id === r.id);
+            return docRow(`Договор · заявка №${r.id}`, k ? 'Подписан' : 'Не подписан', !!k, () => openRepair(r.id, again), k ? when(k.signed_at) : '');
+          })))));
+
+    // 5. Контакты: основной телефон и дополнительные
+    const contacts = h('section', { class: 'panel' },
+      h('div', { class: 'p-head' }, h('h3', {}, 'Контакты'), h('button', { class: 'small primary', onclick: () => contactForm(c, again) }, '+ Добавить')),
+      h('ul', { class: 'cp-contacts' },
+        c.phone ? h('li', {}, h('div', { class: 'cp-c-main' }, '☎ ', telLink(c.phone), copyBtn(c.phone)), h('span', { class: 'tag info' }, 'Основной')) : null,
+        c.contacts.map((x) => h('li', {}, h('div', { class: 'cp-c-main' }, '☎ ', telLink(x.phone), copyBtn(x.phone)),
+          h('div', { class: 'cp-c-meta' }, x.relation ? h('span', { class: 'tag' }, x.relation) : null, x.note ? h('span', { class: 'muted' }, x.note) : null,
+            h('span', { class: 'muted small' }, fmtDate(x.created_at.slice(0, 10))),
+            h('button', { type: 'button', class: 'link danger-link', onclick: () => confirmDialog(`Удалить контакт ${x.phone}?`, async () => { await api(`/client-contacts/${x.id}`, 'DELETE'); toast('Удалено'); again(); }) }, 'Удалить'))))),
+      c.contacts.length ? null : h('div', { class: 'hint' }, 'Добавьте телефон родственника или друга — на случай, если клиент не отвечает.'));
+
+    view.replaceChildren(
+      h('nav', { class: 'crumbs', 'aria-label': 'Навигация' }, h('a', { href: '#/clients' }, 'Клиенты'), h('span', {}, '›'), h('span', {}, c.full_name)),
+      h('h1', { class: 'sr-only' }, c.full_name),
+      h('div', { class: 'cp-head' }, profile, finance),
+      tabs,
+      h('div', { class: 'cp-bottom' }, docs, contacts));
+  }
+  async function renderClients(id) {
+    if (id) return renderClientPage(id);
     const search = h('input', { type: 'search', placeholder: 'Фамилия, телефон, VIN или госномер', class: 'search' });
     const body = h('div');
     const draw = async () => {
       const list = await api(`/clients?q=${encodeURIComponent(search.value.trim())}`);
       body.replaceChildren(h('div', { class: 'card' }, list.length ? h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, 'Клиент'), h('th', {}, 'Телефон'), h('th', {}, 'Машины'), h('th', { class: 'num' }, 'Заявок'), h('th', { class: 'num' }, 'Оплатил'))),
-        h('tbody', {}, list.map((c) => h('tr', { class: 'clickable', onclick: () => openClient(c.id, draw) }, h('td', {}, h('b', {}, c.full_name)), h('td', {}, c.phone),
+        h('tbody', {}, list.map((c) => h('tr', { class: 'clickable', onclick: () => openClient(c.id) }, h('td', {}, h('b', {}, c.full_name)), h('td', {}, c.phone),
           h('td', {}, c.cars.map((x) => h('div', {}, x.title, ' ', plate(x)))), h('td', { class: 'num' }, c.repairs), h('td', { class: 'num' }, money(c.paid)))))) : h('div', { class: 'empty' }, 'Клиентов не найдено')));
     };
     let t; search.addEventListener('input', () => { clearTimeout(t); t = setTimeout(draw, 250); });

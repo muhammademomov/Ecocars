@@ -1394,7 +1394,7 @@ const HOME = () => ['dashboard', 'repairs', 'topay', 'master', 'clients', 'sms',
 let routeSeq = 0;
 let shown = null;
 async function route({ quiet = null } = {}) {
-  const raw = location.hash.replace('#/', '') || HOME();
+  const [raw, arg] = (location.hash.replace('#/', '') || HOME()).split('/'); // «clients/12» — карточка клиента
   const name = pages[raw] && allowed(raw) ? raw : HOME();
   if (quiet === null) quiet = name === shown; // после сохранения на той же странице — без заглушки
   shown = name;
@@ -1408,7 +1408,7 @@ async function route({ quiet = null } = {}) {
   const y = window.scrollY;
   if (!quiet) { view.replaceChildren(h('div', { class: 'page-loading' }, h('span', { class: 'spinner' }), 'Загрузка…')); window.scrollTo(0, 0); }
   try {
-    await page();
+    await page(name === raw ? arg : undefined);
     if (seq !== routeSeq) return;
     addExportButton(name);
     mobilize(name);
@@ -1510,7 +1510,7 @@ async function boot(user) {
   window.addEventListener('hashchange', () => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); route({ quiet: false }); });
   await route();
   // Уведомления: раз в 20 секунд проверяем, не появилось ли новых задач; экран мастера и кассы обновляется сам.
-  const refresh = () => { const cur = location.hash.replace('#/', '') || HOME(); if (['master', 'topay', 'repairs', 'dashboard'].includes(cur) && !dialog.open) route({ quiet: true }); };
+  const refresh = () => { const cur = (location.hash.replace('#/', '') || HOME()).split('/')[0]; if (['master', 'topay', 'repairs', 'dashboard'].includes(cur) && !dialog.open) route({ quiet: true }); };
   svc.pollTasks();
   setInterval(() => svc.pollTasks(refresh), 20000);
 }
