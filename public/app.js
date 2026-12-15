@@ -1395,7 +1395,7 @@ let routeSeq = 0;
 let shown = null;
 async function route({ quiet = null } = {}) {
   const [raw, arg] = (location.hash.replace('#/', '') || HOME()).split('/'); // «clients/12» — карточка клиента
-  const name = pages[raw] && allowed(raw) ? raw : HOME();
+  const name = pages[raw] && (allowed(raw) || (raw === 'repairs' && arg)) ? raw : HOME(); // заявку по ссылке открывает любой, кому сервер её покажет
   if (quiet === null) quiet = name === shown; // после сохранения на той же странице — без заглушки
   shown = name;
   const page = pages[name];
@@ -1510,7 +1510,7 @@ async function boot(user) {
   window.addEventListener('hashchange', () => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); route({ quiet: false }); });
   await route();
   // Уведомления: раз в 20 секунд проверяем, не появилось ли новых задач; экран мастера и кассы обновляется сам.
-  const refresh = () => { const cur = (location.hash.replace('#/', '') || HOME()).split('/')[0]; if (['master', 'topay', 'repairs', 'dashboard'].includes(cur) && !dialog.open) route({ quiet: true }); };
+  const refresh = () => { const [cur, arg] = (location.hash.replace('#/', '') || HOME()).split('/'); if (arg) return; if (['master', 'topay', 'repairs', 'dashboard'].includes(cur) && !dialog.open) route({ quiet: true }); };
   svc.pollTasks();
   setInterval(() => svc.pollTasks(refresh), 20000);
 }
